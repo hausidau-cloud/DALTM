@@ -1,0 +1,21 @@
+# Compiled output
+target/
+*.class
+
+# Runtime data (auto-seeded on first ServerMain launch)
+data/
+
+# NetBeans / IDE private files
+nbproject/private/
+nbactions.xml
+nb-configuration.xml
+.vscode/
+.idea/
+*.iml
+
+# OS / temp files
+Thumbs.db
+Desktop.ini
+*.tmp
+*.part
+~$*.docx
