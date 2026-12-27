@@ -1,4 +1,4 @@
-package com.collabcommander.server;
+        package com.collabcommander.server;
 
 import com.collabcommander.common.CoreUtils.JsonUtil;
 import com.collabcommander.common.CoreUtils.Models.*;
@@ -244,19 +244,19 @@ public interface DataStore {
 
             // Seed whiteboard initial diagram boxes
             WhiteboardElement r1 = new WhiteboardElement(wbSeq.getAndIncrement(), wbDoc.docId(), "seed-rect-client",
-                    ShapeType.RECT, JsonUtil.stringify(JsonUtil.obj("x1", 80, "y1", 120, "x2", 260, "y2", 220)),
+                    ShapeType.RECT, JsonUtil.stringify(JsonUtil.obj("x1", 60, "y1", 120, "x2", 270, "y2", 220)),
                     "#1D4ED8", 3, false, admin.userId(), now());
             WhiteboardElement t1 = new WhiteboardElement(wbSeq.getAndIncrement(), wbDoc.docId(), "seed-text-client",
-                    ShapeType.TEXT, JsonUtil.stringify(JsonUtil.obj("x1", 105, "y1", 175, "text", "Total Commander Client")),
+                    ShapeType.TEXT, JsonUtil.stringify(JsonUtil.obj("x1", 84, "y1", 175, "text", "Total Commander Client")),
                     "#0F172A", 2, false, admin.userId(), now());
             WhiteboardElement r2 = new WhiteboardElement(wbSeq.getAndIncrement(), wbDoc.docId(), "seed-rect-server",
-                    ShapeType.RECT, JsonUtil.stringify(JsonUtil.obj("x1", 400, "y1", 120, "x2", 590, "y2", 220)),
+                    ShapeType.RECT, JsonUtil.stringify(JsonUtil.obj("x1", 400, "y1", 120, "x2", 610, "y2", 220)),
                     "#047857", 3, false, admin.userId(), now());
             WhiteboardElement t2 = new WhiteboardElement(wbSeq.getAndIncrement(), wbDoc.docId(), "seed-text-server",
-                    ShapeType.TEXT, JsonUtil.stringify(JsonUtil.obj("x1", 425, "y1", 175, "text", "WS + OT + TCP Server")),
+                    ShapeType.TEXT, JsonUtil.stringify(JsonUtil.obj("x1", 428, "y1", 175, "text", "WS + OT + TCP Server")),
                     "#0F172A", 2, false, admin.userId(), now());
             WhiteboardElement l1 = new WhiteboardElement(wbSeq.getAndIncrement(), wbDoc.docId(), "seed-line-link",
-                    ShapeType.LINE, JsonUtil.stringify(JsonUtil.obj("x1", 260, "y1", 170, "x2", 400, "y2", 170)),
+                    ShapeType.LINE, JsonUtil.stringify(JsonUtil.obj("x1", 270, "y1", 170, "x2", 400, "y2", 170)),
                     "#D97706", 3, false, admin.userId(), now());
             for (WhiteboardElement el : List.of(r1, t1, r2, t2, l1)) {
                 wbElements.put(el.elementUuid(), el);
