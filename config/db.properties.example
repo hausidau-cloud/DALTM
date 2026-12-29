@@ -1,0 +1,33 @@
+# ============================================================
+# Mau cau hinh CSDL (MySQL 8.0), bao mat TLS/AES-GCM & cong mang
+# Copy thanh config/db.properties va dien jdbc.password cua ban
+# ============================================================
+db.mode=jdbc
+
+# Cau hinh MySQL 8.0
+jdbc.driver=com.mysql.cj.jdbc.Driver
+jdbc.url=jdbc:mysql://localhost:3306/CollabCommander?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Ho_Chi_Minh&characterEncoding=UTF-8
+jdbc.user=root
+jdbc.password=
+
+# Bao mat duong truyen (AES-256-GCM + TLS/SSL wss://, https://, SSLSocket)
+tls.enabled=false
+tls.keystore=cert/collab_keystore.p12
+tls.password=collab123
+security.aes.enabled=true
+security.aes.key=CollabCommander-CMP180-AES256-GCM-Key
+
+# Thu muc luu du lieu & file Server
+storage.root=data/workspace_files
+db.embedded.dir=data/db
+
+# Cong mang
+server.host=0.0.0.0
+server.ws.port=8080
+server.web.port=8081
+server.web.root=web
+server.tcp.port=9090
+server.udp.port=9876
+server.multicast.group=239.255.10.10
+server.multicast.port=9888
+server.multicast.ttl=1

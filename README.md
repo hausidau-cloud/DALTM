@@ -1,39 +1,30 @@
-# CollabCommander (CMP180 — Lập Trình Mạng Máy Tính)
+# CollabCommander (CMP180 — Desktop + Web Realtime)
 
-Ứng dụng **Java (JDK 22) trên NetBeans** — cấu trúc gọn gàng chỉ **3 package, 10 file nguồn chính** (+ 1 file test), tích hợp đầy đủ:
-- **Total Commander 2 khung** (`Local ↔ Remote Shared Workspace`, phím tắt `F3`/`F4`/`F5`/`F6`/`F7`/`F8`, upload/download TCP chunk 64KB + kiểm tra toàn vẹn `SHA-256`).
-- **Cộng tác thời gian thực** (Text/Code Editor tô màu cú pháp + Bảng trắng Whiteboard vẽ trực tiếp) qua **WebSocket (RFC 6455)**, **Publish/Subscribe**, **OT (Operational Transformation)** xử lý xung đột đồng thời, **lịch sử phiên bản / Diff / Rollback**, **bảo mật PBKDF2 + Token + RBAC (`OWNER`/`EDITOR`/`VIEWER`)** và **CSDL 11 bảng đạt chuẩn 3NF**.
+Ứng dụng **Java (JDK 22) trên NetBeans** — **1 Server phục vụ song song cả Desktop (Java Swing) VÀ Web Browser (HTML/CSS/JS)**, giữ cấu trúc siêu gọn **3 package / 10 file Java chính** (+ 1 file test & thư mục `web/`), **0 dependency bắt buộc**.
 
-## Cấu trúc project gọn nhẹ trên NetBeans
-```text
-Source Packages/
-├── com.collabcommander.common
-│   ├── CoreUtils.java          # JSON (UTF-8), PBKDF2/SHA-256, 11 Models 3NF, Giao thức WS/TCP
-│   └── OtEngine.java           # TextOp, OtTransformer (OT), TextDiff (LCS)
-├── com.collabcommander.server
-│   ├── ServerMain.java         # ★ Chạy Server (WS 8080, TCP 9090, UDP 9876, Multicast 9888)
-│   ├── DataStore.java          # Interface DataStore + EmbeddedDataStore (3NF) + JdbcDataStore
-│   ├── Services.java           # Auth, RBAC, Workspace, Version, PubSubBroker, OT Session
-│   └── NetworkServers.java     # WebSocket RFC 6455, TCP File, UDP Cursor, Multicast Announcer
-└── com.collabcommander.client
-    ├── ClientMain.java         # ★ Chạy Client
-    ├── NetworkClients.java     # WsClient, TcpFileClient, UdpPresenceClient, LanDiscoveryClient
-    ├── LoginFrame.java         # Đăng nhập / Đăng ký + Tìm Server LAN (Multicast)
-    └── MainCommanderFrame.java # Total Commander 2 khung + Collab Editor + Whiteboard + Dialogs
-Test Packages/
-└── com.collabcommander
-    └── TestRunner.java         # 8 bài kiểm thử tự động (OT fuzz 1000 lượt + E2E)
-```
+## Tính năng nổi bật
+- **Bản Web (`http://localhost:8081`)** — mở trực tiếp bằng Chrome/Edge (hoặc gửi link LAN `http://<IP-Server>:8081` cho cả lớp, **không cần cài Java**).
+- **Bản Desktop Swing (`ClientMain.java`)** — Total Commander 2 khung (`Local <-> Remote`, `F3`–`F8`, TCP 64KB + SHA-256, UDP cursor, Multicast LAN Auto-Discovery).
+- **Đồng bộ xuyên nền tảng thời gian thực:** người dùng **Chrome (Web)** và **Java Swing (Desktop)** cùng gõ sửa 1 file `MainDemo.java` (OT + Pub/Sub), cùng vẽ `SoDoKienTruc.wb`, cùng xem lịch sử/Diff/Rollback, phân quyền RBAC (`OWNER`/`EDITOR`/`VIEWER`) và Audit Log trên cùng **CSDL 11 bảng chuẩn 3NF**.
 
-## Cách chạy trên NetBeans
-1. **File → Open Project…** → chọn thư mục `CollabCommander` (nhận diện qua `pom.xml`, JDK 22, không cần tải JAR).
-2. Chạy [ServerMain.java](src/main/java/com/collabcommander/server/ServerMain.java) trước (hoặc `run-server.bat`).
-3. Mở 2–3 cửa sổ [ClientMain.java](src/main/java/com/collabcommander/client/ClientMain.java) (hoặc chạy `run-client.bat` nhiều lần).
+## Cách chạy nhanh
+1. **Chạy Server (1 lần):** Run [ServerMain.java](src/main/java/com/collabcommander/server/ServerMain.java) trên NetBeans (hoặc `run-server.bat`).
+   - WebSocket RFC 6455: `ws://0.0.0.0:8080`
+   - **Web Client (HTTP):** **`http://localhost:8081`**
+   - TCP File Server: `9090`
+   - UDP Cursor Server: `9876`
+   - Multicast LAN: `239.255.10.10:9888`
+2. **Mở Client để test cộng tác:**
+   - Mở **Chrome** vào **`http://localhost:8081`** (vd đăng nhập `alice / alice123`).
+   - Mở **Java Swing `ClientMain.java`** (hoặc tab Chrome thứ 2, đăng nhập `bob / bob123`).
+   - Mở `MainDemo.java` hoặc `SoDoKienTruc.wb` ở cả 2 bên để thấy đồng bộ tức thì!
+
+## Deploy trong mạng LAN / Wi-Fi phòng học
+1. 1 máy chạy `ServerMain.java` (cho phép qua Windows Firewall các cổng `8080`, `8081`, `9090`, `9876`, `9888`).
+2. Các máy khác cùng Wi-Fi chỉ cần mở trình duyệt vào **`http://<IP-máy-Server>:8081`** *(xem sẵn trong tab **Mạng & Audit**)* — hoặc chạy `ClientMain.java` và bấm **Tìm Server LAN (Multicast)**.
 
 ## Tài khoản demo
-`admin/admin123` (`OWNER` mọi file) • `alice/alice123` (`EDITOR`) • `bob/bob123` (`EDITOR`) • `viewer1/viewer123` (`VIEWER`).
+`admin/admin123` (`OWNER`) • `alice/alice123` (`EDITOR`) • `bob/bob123` (`EDITOR`) • `viewer1/viewer123` (`VIEWER`).
 
-## Chuyển sang Microsoft SQL Server (tùy chọn)
-1. Mở **SSMS**, chạy file duy nhất [CollabCommander_SQLServer.sql](sql/CollabCommander_SQLServer.sql) (tạo đủ 11 bảng chuẩn 3NF + dữ liệu mẫu với mật khẩu đã băm PBKDF2).
-2. Bỏ comment `mssql-jdbc` trong `pom.xml`.
-3. Đổi `db.mode=jdbc` và điền `jdbc.password` trong `config/db.properties`.
+## Cơ sở dữ liệu SQL Server (chuẩn 3NF)
+Mở SSMS chạy file duy nhất [CollabCommander_SQLServer.sql](sql/CollabCommander_SQLServer.sql). Để nối trực tiếp vào SQL Server, bỏ comment `mssql-jdbc` trong `pom.xml` rồi đổi `db.mode=jdbc` trong `config/db.properties`.

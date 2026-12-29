@@ -1,23 +1,26 @@
 package com.collabcommander.common;
 
 import java.io.*;
-import java.io.BufferedInputStream;
-import java.io.IOException;
-import java.io.InputStream;
-import java.io.Serializable;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.KeyStore;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.security.spec.InvalidKeySpecException;
 import java.util.*;
-import java.util.Base64;
-import java.util.HexFormat;
-import java.util.Map;
+import javax.crypto.Cipher;
+import javax.crypto.SecretKey;
 import javax.crypto.SecretKeyFactory;
+import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.PBEKeySpec;
+import javax.crypto.spec.SecretKeySpec;
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
+import java.security.cert.X509Certificate;
 
 /** Tiện ích dùng chung: JSON (UTF-8), Bảo mật (PBKDF2/SHA-256), Models (11 bảng 3NF + FileMetaDTO), Giao thức (RFC 6455 WS + TCP). */
 public final class CoreUtils {
@@ -413,6 +416,93 @@ public final class CoreUtils {
                 throw new IllegalStateException("SHA-256 unavailable", e);
             }
         }
+
+        // --- AES-256-GCM authenticated encryption (for transport payload confidentiality) ---
+        public static SecretKey deriveAesKey(String passphrase) {
+            try {
+                byte[] digest = MessageDigest.getInstance("SHA-256")
+                        .digest((passphrase == null ? "" : passphrase).getBytes(StandardCharsets.UTF_8));
+                return new SecretKeySpec(digest, "AES");
+            } catch (NoSuchAlgorithmException e) {
+                throw new IllegalStateException("SHA-256 unavailable", e);
+            }
+        }
+
+        public static byte[] encryptAesGcm(byte[] plaintext, SecretKey key) {
+            try {
+                byte[] iv = new byte[12];
+                RNG.nextBytes(iv);
+                Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                cipher.init(Cipher.ENCRYPT_MODE, key, new GCMParameterSpec(128, iv));
+                byte[] ct = cipher.doFinal(plaintext);
+                byte[] out = new byte[iv.length + ct.length];
+                System.arraycopy(iv, 0, out, 0, iv.length);
+                System.arraycopy(ct, 0, out, iv.length, ct.length);
+                return out;
+            } catch (Exception e) {
+                throw new IllegalStateException("AES-GCM encrypt failed", e);
+            }
+        }
+
+        public static byte[] decryptAesGcm(byte[] ivAndCiphertext, SecretKey key) {
+            if (ivAndCiphertext == null || ivAndCiphertext.length < 13) {
+                throw new IllegalArgumentException("Invalid AES-GCM payload");
+            }
+            try {
+                byte[] iv = Arrays.copyOfRange(ivAndCiphertext, 0, 12);
+                byte[] ct = Arrays.copyOfRange(ivAndCiphertext, 12, ivAndCiphertext.length);
+                Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(128, iv));
+                return cipher.doFinal(ct);
+            } catch (Exception e) {
+                throw new IllegalStateException("AES-GCM decrypt failed (wrong key or tampered data)", e);
+            }
+        }
+
+        public static String encryptTextAesGcm(String text, SecretKey key) {
+            return Base64.getEncoder().encodeToString(
+                    encryptAesGcm((text == null ? "" : text).getBytes(StandardCharsets.UTF_8), key));
+        }
+
+        public static String decryptTextAesGcm(String base64Payload, SecretKey key) {
+            return new String(decryptAesGcm(Base64.getDecoder().decode(base64Payload), key), StandardCharsets.UTF_8);
+        }
+
+        // --- TLS/SSL Context (PKCS12 keystore for wss://, https://, SSLSocket) ---
+        public static SSLContext loadSslContext(Path keystorePath, String password) {
+            try {
+                char[] pass = (password == null ? "" : password).toCharArray();
+                KeyStore ks = KeyStore.getInstance("PKCS12");
+                try (InputStream in = Files.newInputStream(keystorePath)) {
+                    ks.load(in, pass);
+                }
+                KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+                kmf.init(ks, pass);
+                SSLContext ctx = SSLContext.getInstance("TLS");
+                ctx.init(kmf.getKeyManagers(), null, RNG);
+                return ctx;
+            } catch (Exception e) {
+                throw new IllegalStateException("Cannot load TLS keystore (" + keystorePath + "): " + e.getMessage(), e);
+            }
+        }
+
+        /** Trust-all SSLContext strictly for local lab/demo self-signed certificates. */
+        public static SSLContext createTrustAllSslContext() {
+            try {
+                TrustManager[] trustAll = {
+                    new X509TrustManager() {
+                        @Override public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
+                        @Override public void checkClientTrusted(X509Certificate[] c, String a) {}
+                        @Override public void checkServerTrusted(X509Certificate[] c, String a) {}
+                    }
+                };
+                SSLContext ctx = SSLContext.getInstance("TLS");
+                ctx.init(null, trustAll, RNG);
+                return ctx;
+            } catch (Exception e) {
+                throw new IllegalStateException("Cannot init client SSLContext", e);
+            }
+        }
     }
 
     // ===== Models.java =====
@@ -423,7 +513,7 @@ public final class CoreUtils {
     public static final class Models {
         private Models() {}
 
-        public enum DocType { FOLDER, TEXT, CODE, WHITEBOARD, BINARY }
+        public enum DocType { FOLDER, TEXT, CODE, WHITEBOARD, WORD, PDF, EXCEL, POWERPOINT, BINARY }
         public enum PermCode { OWNER, EDITOR, VIEWER }
         public enum ShapeType { PEN, LINE, RECT, OVAL, TEXT }
 
@@ -709,6 +799,18 @@ public final class CoreUtils {
         public static final String MSG_PRESENCE_LIST = "PRESENCE_LIST";
         public static final String MSG_AUDIT_LIST = "AUDIT_LIST";
         public static final String MSG_SYSTEM_NOTICE = "SYSTEM_NOTICE";
+        public static final String MSG_CHAT_SEND = "CHAT_SEND";
+        public static final String MSG_CHAT_MSG = "CHAT_MSG";
+        public static final String MSG_CURSOR_MOVE = "CURSOR_MOVE";
+
+        private static final String[] USER_COLORS = {
+            "#3B82F6", "#10B981", "#F59E0B", "#EC4899", "#8B5CF6", "#06B6D4", "#F97316", "#22C55E"
+        };
+
+        public static String userColor(String username) {
+            if (username == null || username.isEmpty()) return USER_COLORS[0];
+            return USER_COLORS[Math.abs(username.hashCode()) % USER_COLORS.length];
+        }
 
         // TCP File Transfer commands (Object Serialization header)
         public enum TcpCommand {

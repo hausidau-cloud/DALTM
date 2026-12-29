@@ -1,0 +1,522 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CollabCommander Web — Cộng tác thời gian thực (CMP180)</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- LOGIN / REGISTER SCREEN (Clean Minimal SaaS) -->
+  <div id="authScreen" class="auth-screen">
+    <div class="auth-card">
+      <div class="auth-card-head">
+        <div class="logo-mark" aria-hidden="true"><span></span><span></span></div>
+        <div>
+          <div class="brand-name">CollabCommander</div>
+          <div class="brand-tag">Không gian làm việc nhóm</div>
+        </div>
+      </div>
+
+      <h2 id="authTitle" class="auth-title">Đăng nhập</h2>
+      <p id="authSubtitle" class="auth-sub">Nhập tài khoản của bạn để tiếp tục làm việc.</p>
+
+      <form id="authForm" class="auth-form" autocomplete="off">
+        <label class="field">
+          <span>Tên đăng nhập</span>
+          <input id="inpUsername" type="text" value="hieu" required />
+        </label>
+        <label class="field">
+          <span>Mật khẩu</span>
+          <input id="inpPassword" type="password" value="hieu123" required />
+        </label>
+
+        <div id="registerFields" class="hidden">
+          <label class="field">
+            <span>Email</span>
+            <input id="inpEmail" type="email" placeholder="ten@example.com" />
+          </label>
+          <label class="field">
+            <span>Họ và tên</span>
+            <input id="inpFullName" type="text" placeholder="Nguyễn Văn A" />
+          </label>
+        </div>
+
+        <button type="submit" id="btnAuthSubmit" class="btn btn-primary btn-block">Đăng nhập</button>
+
+        <div class="demo-row">
+          <span class="demo-caption">Chọn nhanh:</span>
+          <button type="button" class="chip chip-admin" data-user="admin" data-pass="admin123">admin</button>
+          <button type="button" class="chip active" data-user="hieu" data-pass="hieu123">hieu</button>
+          <button type="button" class="chip" data-user="cuong" data-pass="cuong123">cuong</button>
+          <button type="button" class="chip" data-user="hau" data-pass="hau123">hau</button>
+        </div>
+
+        <div class="auth-switch-row">
+          <button type="button" id="btnToggleAuthMode" class="btn btn-ghost btn-sm">Tạo tài khoản mới</button>
+        </div>
+      </form>
+
+      <div id="authStatus" class="auth-status"></div>
+    </div>
+  </div>
+
+  <!-- MAIN APP SHELL -->
+  <div id="appShell" class="app-shell hidden">
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="logo-mark sm" aria-hidden="true"><span></span><span></span></div>
+        <span class="topbar-brand">CollabCommander</span>
+        <span id="connPill" class="conn-pill online">● Trực tuyến</span>
+      </div>
+      <div class="topbar-right">
+        <div id="adminBellWrap" class="bell-wrap">
+          <button id="btnAdminBell" class="bell-btn" type="button" title="Thông báo hoạt động nhóm">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/>
+              <path d="M13.73 21a2 2 0 0 1-3.46 0"/>
+            </svg>
+            <span id="adminBellBadge" class="bell-badge hidden">0</span>
+          </button>
+          <div id="adminAlertPanel" class="alert-popover hidden">
+            <div class="alert-pop-head">
+              <span>Thông báo nhóm</span>
+              <button id="btnMarkAlertsRead" class="btn btn-ghost btn-xs" type="button">Đã đọc</button>
+            </div>
+            <div id="adminAlertList" class="alert-pop-list">
+              <div class="chat-empty">Chưa có thông báo nào.</div>
+            </div>
+          </div>
+        </div>
+        <div id="userAvatar" class="avatar">H</div>
+        <div class="user-meta">
+          <div id="userFullName" class="user-name">Hiệu</div>
+          <div id="userSub" class="user-sub">hieu • MEMBER</div>
+        </div>
+        <button id="btnLogout" class="btn btn-secondary btn-sm">Đăng xuất</button>
+      </div>
+    </header>
+
+    <div class="app-body">
+      <nav class="sidebar" aria-label="Điều hướng chính">
+        <div class="sidebar-label">KHÔNG GIAN LÀM VIỆC</div>
+        <button class="nav-btn active" data-view="files">
+          <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2" y="3" width="7" height="14" rx="1.8"/><rect x="11" y="3" width="7" height="14" rx="1.8"/></svg>
+          <span>Quản lý File</span>
+        </button>
+        <button class="nav-btn" data-view="editor">
+          <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M6.5 5 2.5 10l4 5M13.5 5l4 5-4 5M11.2 4 8.8 16"/></svg>
+          <span>Collab Editor</span>
+        </button>
+        <button class="nav-btn" data-view="whiteboard">
+          <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2.5" y="3" width="15" height="14" rx="2.5"/><path d="m6 13 3.5-5 4 4"/></svg>
+          <span>Bảng trắng</span>
+        </button>
+        <button class="nav-btn" data-view="network">
+          <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="10" cy="10" r="7"/><path d="M3 10h14M10 3c-3 3-3 11 0 14M10 3c3 3 3 11 0 14"/></svg>
+          <span>Mạng &amp; Audit</span>
+        </button>
+
+        <div class="sidebar-footer">
+          <div class="sf-title">DỊCH VỤ MẠNG</div>
+          <div class="sf-row"><span><i class="dot green"></i>WebSocket</span><code id="sfWs">:8080</code></div>
+          <div class="sf-row"><span><i class="dot blue"></i>Web HTTP</span><code id="sfWeb">:8081</code></div>
+          <div class="sf-row"><span><i class="dot orange"></i>TCP File</span><code id="sfTcp">:9090</code></div>
+          <div class="sf-row"><span><i class="dot purple"></i>UDP Cursor</span><code id="sfUdp">:9876</code></div>
+        </div>
+      </nav>
+
+      <main class="content">
+        <!-- VIEW 1: FILES (Dual-Pane Local <-> Remote) -->
+        <section id="view-files" class="view active">
+          <div id="filesSplit" class="files-split">
+            <!-- LOCAL PANE (activated by Chọn thư mục Local) -->
+            <div id="localPane" class="card full-card hidden">
+              <div class="card-accent blue"></div>
+              <div class="card-toolbar">
+                <div class="toolbar-left">
+                  <h3 class="view-title blue">Máy cục bộ (Local) <span class="subtle-tag">File System API</span></h3>
+                  <div class="path-bar"><span id="localFolderName">Chưa chọn thư mục</span></div>
+                </div>
+                <div class="toolbar-right">
+                  <input id="inpLocalFilter" class="input-sm" type="search" placeholder="Lọc file local..." />
+                  <button id="btnCloseLocal" class="btn btn-secondary btn-xs">Đóng</button>
+                </div>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead><tr><th>TÊN FILE</th><th class="num">KÍCH THƯỚC</th><th class="right">COPY</th></tr></thead>
+                  <tbody id="localTbody"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- REMOTE PANE -->
+            <div class="card full-card">
+              <div class="card-accent green"></div>
+              <div class="card-toolbar">
+                <div class="toolbar-left">
+                  <h3 class="view-title">Shared Workspace <span class="subtle-tag">Realtime Pub/Sub</span></h3>
+                  <div class="path-bar">
+                    <button id="btnRemoteUp" class="btn btn-secondary btn-xs">..</button>
+                    <span id="remoteBreadcrumb">/Shared Lab CMP180</span>
+                  </div>
+                </div>
+                <div class="toolbar-right">
+                  <input id="inpFileFilter" class="input-sm" type="search" placeholder="Lọc nhanh tên file..." />
+                  <button id="btnRefreshFiles" class="btn btn-secondary btn-sm">Tải lại</button>
+                </div>
+              </div>
+
+              <div id="dropZone" class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>TÊN TÀI LIỆU</th>
+                      <th class="num">KÍCH THƯỚC</th>
+                      <th>REV</th>
+                      <th>QUYỀN</th>
+                      <th>CHỦ SỞ HỮU</th>
+                      <th class="right">THAO TÁC</th>
+                    </tr>
+                  </thead>
+                  <tbody id="filesTbody"></tbody>
+                </table>
+              </div>
+
+              <div class="action-bar">
+                <div class="action-left">
+                  <button id="btnPickLocalDir" class="btn btn-secondary btn-sm">Chọn thư mục Local</button>
+                  <input id="inpLocalDirFallback" type="file" webkitdirectory multiple hidden />
+                  <button id="btnUploadTrigger" class="btn btn-secondary btn-sm">Upload file</button>
+                  <input id="inpFileUpload" type="file" hidden />
+                  <button id="btnNewFolder" class="btn btn-secondary btn-sm">+ Thư mục mới</button>
+                  <button id="btnNewCollab" class="btn btn-primary btn-sm">+ File cộng tác</button>
+                </div>
+                <div class="hint-text">Kéo thả file hoặc chọn thư mục máy để đồng bộ 2 khung</div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 2: COLLAB EDITOR + CHAT -->
+        <section id="view-editor" class="view">
+          <div class="card full-card">
+            <div class="card-toolbar">
+              <div class="toolbar-left inline">
+                <select id="selEditorDoc" class="select-sm"></select>
+                <span id="edRevPill" class="pill blue">REV 0</span>
+                <span id="edPermPill" class="pill gray">-</span>
+              </div>
+              <div class="toolbar-right">
+                <div id="edAvatarStack" class="avatar-stack" title="Thành viên đang trong tài liệu này"></div>
+                <button id="btnSaveSnap" class="btn btn-primary btn-sm" disabled>Lưu phiên bản</button>
+                <button id="btnSaveLocal" class="btn btn-secondary btn-sm" disabled>Lưu về máy...</button>
+                <button id="btnVerHistory" class="btn btn-secondary btn-sm" disabled>Lịch sử / Diff</button>
+                <button id="btnEdShare" class="btn btn-secondary btn-sm hidden" disabled>Phân quyền</button>
+              </div>
+            </div>
+
+            <div class="editor-chat-split">
+              <div class="editor-shell">
+                <pre id="edGutter" class="editor-gutter" aria-hidden="true">1</pre>
+                <div id="edCodeLayer" class="editor-layer">
+                  <pre id="edHighlight" class="editor-highlight" aria-hidden="true"><code id="edHighlightCode"></code></pre>
+                  <textarea id="edTextarea" class="editor-area" spellcheck="false" disabled
+                            placeholder="Chọn 1 file Text/Code/Word/PDF ở dropdown phía trên hoặc nhấp vào file từ mục Quản lý File..."></textarea>
+                </div>
+                <iframe id="edPdfFrame" class="editor-pdf-frame hidden" title="Xem trước PDF"></iframe>
+              </div>
+
+              <aside class="chat-panel">
+                <div class="chat-head">CHAT NHÓM <span class="subtle-tag">Pub/Sub</span></div>
+                <div id="chatMessages" class="chat-messages">
+                  <div class="chat-empty">Mở 1 tài liệu để trò chuyện realtime cùng nhóm.</div>
+                </div>
+                <form id="chatForm" class="chat-form">
+                  <input id="inpChatText" class="input-sm" type="text" placeholder="Nhập tin nhắn (Enter)..." maxlength="500" disabled />
+                  <button id="btnChatSend" type="submit" class="btn btn-primary btn-sm" disabled>Gửi</button>
+                </form>
+              </aside>
+            </div>
+
+            <div class="status-strip">
+              <span id="edPresence" class="status-green">● Đang cộng tác: -</span>
+              <div id="edCursors" class="cursor-pills"><span class="muted">Con trỏ: -</span></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 3: WHITEBOARD -->
+        <section id="view-whiteboard" class="view">
+          <div class="card full-card">
+            <div class="wb-header">
+              <div class="wb-header-row">
+                <div class="toolbar-left inline">
+                  <select id="selWbDoc" class="select-sm"></select>
+                  <span id="wbPermPill" class="pill gray">-</span>
+                </div>
+                <div class="toolbar-right">
+                  <div id="wbAvatarStack" class="avatar-stack" title="Thành viên đang trong bảng trắng"></div>
+                  <button id="btnWbUndo" class="btn btn-secondary btn-sm" disabled title="Hoàn tác nét vừa vẽ (Ctrl+Z)">Hoàn tác</button>
+                  <button id="btnWbClear" class="btn btn-danger btn-sm" disabled>Xóa hết</button>
+                  <button id="btnWbShare" class="btn btn-secondary btn-sm hidden" disabled>Phân quyền</button>
+                </div>
+              </div>
+              <div class="wb-header-row wb-tools">
+                <div class="tool-group">
+                  <button class="tool-btn active" data-tool="PEN">PEN</button>
+                  <button class="tool-btn" data-tool="LINE">LINE</button>
+                  <button class="tool-btn" data-tool="RECT">RECT</button>
+                  <button class="tool-btn" data-tool="OVAL">OVAL</button>
+                  <button class="tool-btn" data-tool="TEXT">TEXT</button>
+                  <button class="tool-btn tool-eraser" data-tool="ERASER">TẨY</button>
+                </div>
+                <div class="swatch-group">
+                  <button class="swatch active" data-color="#1D4ED8" style="background:#1D4ED8" aria-label="Xanh dương"></button>
+                  <button class="swatch" data-color="#059669" style="background:#059669" aria-label="Xanh lá"></button>
+                  <button class="swatch" data-color="#DC2626" style="background:#DC2626" aria-label="Đỏ"></button>
+                  <button class="swatch" data-color="#D97706" style="background:#D97706" aria-label="Cam"></button>
+                  <button class="swatch" data-color="#0F172A" style="background:#0F172A" aria-label="Đen"></button>
+                  <label class="width-ctrl">Nét <input id="wbWidth" type="number" min="1" max="16" value="3" /></label>
+                </div>
+              </div>
+            </div>
+
+            <div class="wb-stage">
+              <canvas id="wbCanvas" width="1200" height="660"></canvas>
+            </div>
+
+            <div class="status-strip">
+              <span id="wbPresence" class="status-green">● Đang cộng tác: -</span>
+              <span class="muted">Mọi nét vẽ đồng bộ thời gian thực với Desktop &amp; các tab Web khác</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 4: NETWORK & AUDIT -->
+        <section id="view-network" class="view">
+          <div class="kpi-grid">
+            <div class="card kpi-card"><div class="card-accent green"></div><div class="kpi-k">WEBSOCKET RFC 6455</div><div id="kpiWs" class="kpi-v green">:8080</div><div class="kpi-s">OT • Pub/Sub • Whiteboard</div></div>
+            <div class="card kpi-card"><div class="card-accent blue"></div><div class="kpi-k">WEB HTTP SERVER</div><div id="kpiWeb" class="kpi-v blue">:8081</div><div class="kpi-s">Built-in JDK HttpServer</div></div>
+            <div class="card kpi-card"><div class="card-accent orange"></div><div class="kpi-k">TCP FILE SERVER</div><div id="kpiTcp" class="kpi-v orange">:9090</div><div class="kpi-s">Chunk 64KB • SHA-256</div></div>
+            <div class="card kpi-card"><div class="card-accent purple"></div><div class="kpi-k">UDP / MULTICAST</div><div id="kpiUdp" class="kpi-v purple">:9876</div><div class="kpi-s">Cursor &amp; LAN Discovery</div></div>
+          </div>
+
+          <div class="card lan-strip">
+            <div>
+              <span class="muted">Link chia sẻ trong mạng LAN / Wi-Fi:</span>
+              <code id="lanShareUrl" class="lan-url">http://127.0.0.1:8081</code>
+            </div>
+            <div class="inline">
+              <button id="btnCopyLan" class="btn btn-secondary btn-sm">Copy link LAN</button>
+              <button id="btnRefreshAudit" class="btn btn-primary btn-sm">Tải lại Audit Log</button>
+            </div>
+          </div>
+
+          <div id="memberStatsCard" class="card hidden">
+            <div class="card-toolbar">
+              <span class="section-cap">TRẠNG THÁI &amp; THỜI GIAN HOẠT ĐỘNG THÀNH VIÊN (CHỈ ADMIN)</span>
+              <div class="inline">
+                <span id="memberOnlineCount" class="pill green">0 trực tuyến</span>
+                <button id="btnAddMember" type="button" class="btn btn-primary btn-xs">+ Thêm thành viên</button>
+              </div>
+            </div>
+            <div class="table-wrap" style="max-height:220px;">
+              <table class="data-table">
+                <thead>
+                  <tr><th>THÀNH VIÊN</th><th>VAI TRÒ</th><th>TRẠNG THÁI</th><th>THỜI GIAN HOẠT ĐỘNG</th><th>IP GẦN NHẤT</th></tr>
+                </thead>
+                <tbody id="memberStatsTbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card grow-card">
+            <div class="card-toolbar">
+              <span class="section-cap">NHẬT KÝ HOẠT ĐỘNG &amp; BẢO MẬT (CSDL CHUẨN 3NF — AUDIT_LOGS)</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr><th>THỜI GIAN</th><th>TÀI KHOẢN</th><th>HÀNH ĐỘNG</th><th>IP</th><th>CHI TIẾT</th></tr>
+                </thead>
+                <tbody id="auditTbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- MODAL: VERSION HISTORY & DIFF -->
+  <div id="modalVersions" class="modal hidden">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <h3 id="verModalTitle">Lịch sử phiên bản &amp; Diff</h3>
+        <button class="icon-close" data-close="modalVersions">&times;</button>
+      </div>
+      <div class="modal-split">
+        <div class="modal-list-pane">
+          <table class="data-table">
+            <thead><tr><th>VER</th><th>REV</th><th>TÁC GIẢ</th><th>GHI CHÚ</th></tr></thead>
+            <tbody id="verTbody"></tbody>
+          </table>
+        </div>
+        <div class="ver-right-pane">
+          <div id="verMetaBar" class="ver-meta-bar hidden">
+            <div class="ver-meta-text">
+              <div id="verMetaNote" class="ver-meta-note"></div>
+              <div id="verMetaSub" class="muted"></div>
+            </div>
+            <div class="ver-mode-btns">
+              <button id="btnVerModeDiff" type="button" class="btn btn-secondary btn-xs active-tab">Diff</button>
+              <button id="btnVerModeFull" type="button" class="btn btn-secondary btn-xs">Nội dung đầy đủ</button>
+            </div>
+          </div>
+          <div id="diffView" class="diff-view">Chọn một phiên bản để xem ghi chú &amp; thay đổi...</div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <span class="muted">Đỏ (-): bản cũ • Xanh (+): bản hiện tại</span>
+        <div class="inline">
+          <button class="btn btn-secondary btn-sm" data-close="modalVersions">Đóng</button>
+          <button id="btnDownloadVer" class="btn btn-secondary btn-sm" disabled>Tải bản này về máy...</button>
+          <button id="btnDoRollback" class="btn btn-primary btn-sm" disabled>Khôi phục phiên bản này</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: SHARE PERMISSIONS -->
+  <div id="modalShare" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="shareModalTitle">Phân quyền RBAC</h3>
+        <button class="icon-close" data-close="modalShare">&times;</button>
+      </div>
+      <div class="modal-body">
+        <table class="data-table">
+          <thead><tr><th>TÀI KHOẢN</th><th>HỌ TÊN</th><th>QUYỀN HIỆN TẠI</th></tr></thead>
+          <tbody id="permTbody"></tbody>
+        </table>
+      </div>
+      <div class="modal-footer">
+        <div class="inline">
+          <select id="selPermUser" class="select-sm"></select>
+          <select id="selPermCode" class="select-sm">
+            <option value="VIEWER">VIEWER</option>
+            <option value="EDITOR">EDITOR</option>
+            <option value="OWNER">OWNER</option>
+          </select>
+        </div>
+        <button id="btnSavePerm" class="btn btn-primary btn-sm">Cập nhật quyền</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: NEW COLLAB DOC -->
+  <div id="modalNewDoc" class="modal hidden">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <h3>Tạo tài liệu cộng tác mới</h3>
+        <button class="icon-close" data-close="modalNewDoc">&times;</button>
+      </div>
+      <form id="newDocForm" class="modal-body">
+        <label class="field">
+          <span>Tên tài liệu</span>
+          <input id="inpNewDocName" type="text" value="BaiTap.java" required />
+        </label>
+        <label class="field">
+          <span>Loại tài liệu</span>
+          <select id="selNewDocType" class="select-sm full">
+            <option value="CODE">CODE (Java, JS, SQL, HTML...)</option>
+            <option value="TEXT">TEXT (văn bản / ghi chú .txt, .md)</option>
+            <option value="WORD">WORD (tài liệu Microsoft Word .docx)</option>
+            <option value="PDF">PDF (tài liệu xem trực tiếp .pdf)</option>
+            <option value="EXCEL">EXCEL (bảng tính .xlsx)</option>
+            <option value="POWERPOINT">POWERPOINT (trình chiếu .pptx)</option>
+            <option value="WHITEBOARD">WHITEBOARD (bảng trắng .wb)</option>
+          </select>
+        </label>
+        <div class="modal-footer bare">
+          <button type="button" class="btn btn-secondary btn-sm" data-close="modalNewDoc">Hủy</button>
+          <button type="submit" class="btn btn-primary btn-sm">Tạo tài liệu</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: ADMIN ADD MEMBER -->
+  <div id="modalAddMember" class="modal hidden">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <h3>Thêm thành viên &amp; Cấp tài khoản</h3>
+        <button class="icon-close" data-close="modalAddMember">&times;</button>
+      </div>
+      <form id="addMemberForm" class="modal-body" autocomplete="off">
+        <label class="field">
+          <span>Tên đăng nhập (username)</span>
+          <input id="inpMemUser" type="text" placeholder="vd: minh" minlength="3" required />
+        </label>
+        <label class="field">
+          <span>Mật khẩu</span>
+          <input id="inpMemPass" type="password" placeholder="Ít nhất 6 ký tự" minlength="6" required />
+        </label>
+        <label class="field">
+          <span>Họ và tên</span>
+          <input id="inpMemName" type="text" placeholder="vd: Nguyễn Minh" />
+        </label>
+        <label class="field">
+          <span>Email (tùy chọn)</span>
+          <input id="inpMemEmail" type="email" placeholder="minh@collab.local" />
+        </label>
+        <div class="inline" style="gap:10px;">
+          <label class="field" style="flex:1;">
+            <span>Vai trò</span>
+            <select id="selMemRole" class="select-sm full">
+              <option value="MEMBER">MEMBER (Thành viên)</option>
+              <option value="ADMIN">ADMIN (Quản trị viên)</option>
+            </select>
+          </label>
+          <label class="field" style="flex:1;">
+            <span>Quyền mặc định</span>
+            <select id="selMemPerm" class="select-sm full">
+              <option value="VIEWER">VIEWER (Chỉ xem)</option>
+              <option value="EDITOR">EDITOR (Được sửa)</option>
+            </select>
+          </label>
+        </div>
+        <div class="modal-footer bare">
+          <button type="button" class="btn btn-secondary btn-sm" data-close="modalAddMember">Hủy</button>
+          <button type="submit" class="btn btn-primary btn-sm">Cấp tài khoản</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: SAVE VERSION NOTE (replaces ugly browser prompt) -->
+  <div id="modalSaveNote" class="modal hidden">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <h3>Lưu phiên bản mới</h3>
+        <button class="icon-close" data-close="modalSaveNote">&times;</button>
+      </div>
+      <form id="saveNoteForm" class="modal-body">
+        <label class="field">
+          <span>Ghi chú cập nhật (sẽ gửi thông báo cho nhóm)</span>
+          <input id="inpSaveNote" type="text" placeholder="Ví dụ: Đã sửa xong phần mở đầu..." maxlength="200" required />
+        </label>
+        <div class="modal-footer bare">
+          <button type="button" class="btn btn-secondary btn-sm" data-close="modalSaveNote">Hủy</button>
+          <button type="submit" class="btn btn-primary btn-sm">Lưu &amp; thông báo nhóm</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="toastStack" class="toast-stack"></div>
+  <script src="app.js"></script>
+</body>
+</html>

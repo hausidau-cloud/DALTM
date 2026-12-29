@@ -1,0 +1,38 @@
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: collab-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-collab123}
+      MYSQL_DATABASE: CollabCommander
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./sql/CollabCommander_MySQL.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-p${MYSQL_ROOT_PASSWORD:-collab123}"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  server:
+    build: .
+    container_name: collab-server
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+      - "8081:8081"
+      - "9090:9090"
+      - "9876:9876/udp"
+      - "9888:9888/udp"
+    volumes:
+      - ./data:/app/data
+      - ./config:/app/config
+
+volumes:
+  mysql_data:

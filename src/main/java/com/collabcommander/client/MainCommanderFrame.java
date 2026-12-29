@@ -52,6 +52,7 @@ public class MainCommanderFrame extends JFrame {
     private final String token;
     private final Map<String, Object> user;
     private final String username;
+    private final boolean isAdmin;
 
     private final CardLayout cardLayout = new CardLayout();
     private final JPanel contentCards = new JPanel(cardLayout);
@@ -113,6 +114,7 @@ public class MainCommanderFrame extends JFrame {
         this.token = JsonUtil.getString(authResp, "token", "");
         this.user = (Map<String, Object>) authResp.getOrDefault("user", Map.of());
         this.username = JsonUtil.getString(user, "username", "user");
+        this.isAdmin = "ADMIN".equalsIgnoreCase(JsonUtil.getString(user, "roleCode", ""));
 
         UdpPresenceClient tmpUdp = null;
         try {
@@ -162,8 +164,8 @@ public class MainCommanderFrame extends JFrame {
             @Override public boolean isCellEditable(int r, int c) { return false; }
         };
 
-        editorPanel = new CollabEditorPanel(this, ws, udp, username);
-        whiteboardPanel = new WhiteboardPanel(this, ws);
+        editorPanel = new CollabEditorPanel(this, ws, udp, username, isAdmin);
+        whiteboardPanel = new WhiteboardPanel(this, ws, isAdmin);
 
         setDefaultCloseOperation(EXIT_ON_CLOSE);
         setSize(1340, 820);
@@ -644,6 +646,7 @@ public class MainCommanderFrame extends JFrame {
         JButton btnNewDoc = Theme.primaryButton("+ File cộng tác");
         btnShare.addActionListener(e -> shareSelectedRemote());
         btnNewDoc.addActionListener(e -> createCollabDoc());
+        btnShare.setVisible(isAdmin);
         actions.add(btnShare);
         actions.add(btnNewDoc);
 
@@ -844,7 +847,15 @@ public class MainCommanderFrame extends JFrame {
                 }
                 case Protocol.MSG_SYSTEM_NOTICE ->
                         setStatus(Theme.ACCENT_LIGHT, "[Thông báo] " + JsonUtil.getString(msg, "message", ""));
-                case Protocol.MSG_OT_BROADCAST, Protocol.MSG_DOC_STATE -> editorPanel.handleServerEvent(msg);
+                case "NOTIFY", "ADMIN_NOTIFY" -> {
+                    String actor = JsonUtil.getString(msg, "actor", "");
+                    if (!actor.equals(username)) {
+                        setStatus(Theme.WARNING, "🔔 " + JsonUtil.getString(msg, "message", ""));
+                        Toolkit.getDefaultToolkit().beep();
+                    }
+                }
+                case Protocol.MSG_OT_BROADCAST, Protocol.MSG_DOC_STATE,
+                        Protocol.MSG_CHAT_MSG, Protocol.MSG_CURSOR_MOVE -> editorPanel.handleServerEvent(msg);
                 case Protocol.MSG_WB_OP, Protocol.MSG_WB_CLEAR -> whiteboardPanel.handleServerEvent(msg);
                 case Protocol.MSG_PRESENCE_LIST -> {
                     editorPanel.handleServerEvent(msg);
@@ -980,7 +991,7 @@ public class MainCommanderFrame extends JFrame {
             if (currentRemoteParentId != null) remoteParentStack.push(currentRemoteParentId);
             currentRemoteParentId = docId;
             refreshRemote();
-        } else if ("TEXT".equals(type) || "CODE".equals(type)) {
+        } else if ("TEXT".equals(type) || "CODE".equals(type) || "WORD".equals(type)) {
             selectCard(CARD_EDITOR);
             editorPanel.openDocument(docId);
         } else if ("WHITEBOARD".equals(type)) {
@@ -1104,8 +1115,17 @@ public class MainCommanderFrame extends JFrame {
     }
 
     private void createCollabDoc() {
-        JTextField txtName = new JTextField("GhiChu.java");
-        JComboBox<String> cmbType = new JComboBox<>(new String[]{"CODE", "TEXT", "WHITEBOARD"});
+        JTextField txtName = new JTextField("TaiLieu.java");
+        JComboBox<String> cmbType = new JComboBox<>(new String[]{"CODE", "TEXT", "WORD", "PDF", "EXCEL", "POWERPOINT", "WHITEBOARD"});
+        Map<String, String> extMap = Map.of(
+                "CODE", ".java", "TEXT", ".txt", "WORD", ".docx",
+                "PDF", ".pdf", "EXCEL", ".xlsx", "POWERPOINT", ".pptx", "WHITEBOARD", ".wb");
+        cmbType.addActionListener(ev -> {
+            String ext = extMap.getOrDefault((String) cmbType.getSelectedItem(), ".txt");
+            String cur = txtName.getText().trim();
+            String base = cur.isEmpty() ? "TaiLieu" : cur.replaceAll("\\.[^.]+$", "");
+            txtName.setText(base + ext);
+        });
         JPanel p = new JPanel(new GridLayout(2, 2, 8, 8));
         p.add(new JLabel("Tên tài liệu:")); p.add(txtName);
         p.add(new JLabel("Loại tài liệu:")); p.add(cmbType);
@@ -1116,7 +1136,9 @@ public class MainCommanderFrame extends JFrame {
         String type = (String) cmbType.getSelectedItem();
         if (name.isEmpty()) return;
         String starter = "CODE".equals(type) ? "// Code cộng tác thời gian thực\npublic class Demo {\n}\n"
-                : "TEXT".equals(type) ? "Ghi chú cộng tác nhóm...\n" : "";
+                : "TEXT".equals(type) ? "Ghi chú cộng tác nhóm...\n"
+                : "WORD".equals(type) ? "Tài liệu Word tạo từ CollabCommander (CMP180)."
+                : "";
         ws.requestAsync(JsonUtil.obj("type", Protocol.MSG_DOC_CREATE,
                 "workspaceId", currentWorkspaceId, "parentDocId", currentRemoteParentId,
                 "docName", name, "docType", type, "content", starter))
@@ -1193,6 +1215,10 @@ public class MainCommanderFrame extends JFrame {
     }
 
     private void shareSelectedRemote() {
+        if (!isAdmin) {
+            JOptionPane.showMessageDialog(this, "Chỉ tài khoản ADMIN mới được chỉnh phân quyền.");
+            return;
+        }
         int row = remoteTable.getSelectedRow();
         if (row < 0 || row >= remoteEntries.size()) {
             JOptionPane.showMessageDialog(this, "Vui lòng chọn 1 tài liệu ở khung REMOTE trước khi phân quyền.");
@@ -1737,6 +1763,30 @@ public class MainCommanderFrame extends JFrame {
                         g2.setStroke(new BasicStroke(1.4f));
                         g2.drawOval(x + 4, y + 5, 5, 5);
                         g2.drawRect(x + 10, y + 8, 4, 4);
+                    } else if ("WORD".equals(docType)) {
+                        g2.setColor(new Color(37, 99, 235));
+                        g2.fillRoundRect(x + 2, y + 1, 14, 16, 3, 3);
+                        g2.setColor(Color.WHITE);
+                        g2.setFont(new Font("Segoe UI", Font.BOLD, 10));
+                        g2.drawString("W", x + 4, y + 13);
+                    } else if ("PDF".equals(docType)) {
+                        g2.setColor(new Color(220, 38, 38));
+                        g2.fillRoundRect(x + 2, y + 1, 14, 16, 3, 3);
+                        g2.setColor(Color.WHITE);
+                        g2.setFont(new Font("Segoe UI", Font.BOLD, 6));
+                        g2.drawString("PDF", x + 3, y + 12);
+                    } else if ("EXCEL".equals(docType)) {
+                        g2.setColor(new Color(5, 150, 105));
+                        g2.fillRoundRect(x + 2, y + 1, 14, 16, 3, 3);
+                        g2.setColor(Color.WHITE);
+                        g2.setFont(new Font("Segoe UI", Font.BOLD, 10));
+                        g2.drawString("X", x + 5, y + 13);
+                    } else if ("POWERPOINT".equals(docType)) {
+                        g2.setColor(new Color(234, 88, 12));
+                        g2.fillRoundRect(x + 2, y + 1, 14, 16, 3, 3);
+                        g2.setColor(Color.WHITE);
+                        g2.setFont(new Font("Segoe UI", Font.BOLD, 10));
+                        g2.drawString("P", x + 5, y + 13);
                     } else {
                         g2.setColor(new Color(100, 116, 139));
                         g2.fillRoundRect(x + 2, y + 1, 14, 16, 3, 3);
@@ -1816,6 +1866,7 @@ public class MainCommanderFrame extends JFrame {
         private final WsClient ws;
         private final UdpPresenceClient udp;
         private final String username;
+        private final boolean isAdmin;
         private final String clientId;
 
         private final JLabel lblDocTitle = new JLabel("Chọn file Text / Code ở mục Quản lý File để bắt đầu cộng tác");
@@ -1827,8 +1878,14 @@ public class MainCommanderFrame extends JFrame {
         private final JTextPane editor = new JTextPane();
         private final JTextArea lineNumbers = new JTextArea("1");
         private final JButton btnSnapshot = Theme.primaryButton("Lưu phiên bản");
+        private final JButton btnSaveLocal = Theme.secondaryButton("Lưu về máy...");
         private final JButton btnHistory = Theme.secondaryButton("Lịch sử / Diff");
         private final JButton btnShare = Theme.secondaryButton("Phân quyền");
+
+        // Realtime Chat panel (Pub/Sub per document)
+        private final JTextPane chatLog = new JTextPane();
+        private final JTextField txtChat = Theme.modernTextField("");
+        private final JButton btnChatSend = Theme.primaryButton("Gửi");
 
         private long currentDocId = -1;
         private String currentDocName = "";
@@ -1838,14 +1895,17 @@ public class MainCommanderFrame extends JFrame {
         private String lastSyncedText = "";
         private boolean applyingRemote = false;
 
-        private final LinkedHashMap<String, Integer> remoteCursors = new LinkedHashMap<>();
+        private record CursorInfo(int caret, int line, int col, String colorHex) {}
+        private final LinkedHashMap<String, CursorInfo> remoteCursors = new LinkedHashMap<>();
+        private final List<Object> cursorHighlights = new ArrayList<>();
         private final javax.swing.Timer highlightTimer;
 
-        public CollabEditorPanel(Frame owner, WsClient ws, UdpPresenceClient udp, String username) {
+        public CollabEditorPanel(Frame owner, WsClient ws, UdpPresenceClient udp, String username, boolean isAdmin) {
             this.owner = owner;
             this.ws = ws;
             this.udp = udp;
             this.username = username;
+            this.isAdmin = isAdmin;
             this.clientId = username + "-" + UUID.randomUUID().toString().substring(0, 6);
 
             highlightTimer = new javax.swing.Timer(120, e -> applySyntaxHighlight());
@@ -1876,9 +1936,12 @@ public class MainCommanderFrame extends JFrame {
             JPanel right = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
             right.setOpaque(false);
             btnSnapshot.setEnabled(false);
+            btnSaveLocal.setEnabled(false);
             btnHistory.setEnabled(false);
             btnShare.setEnabled(false);
+            btnShare.setVisible(isAdmin);
             right.add(btnSnapshot);
+            right.add(btnSaveLocal);
             right.add(btnHistory);
             right.add(btnShare);
             topBar.add(right, BorderLayout.EAST);
@@ -1903,7 +1966,55 @@ public class MainCommanderFrame extends JFrame {
 
             JScrollPane scroll = Theme.darkScrollPane(editor);
             scroll.setRowHeaderView(lineNumbers);
-            add(scroll, BorderLayout.CENTER);
+
+            // Realtime Chat side panel
+            JPanel chatPanel = new JPanel(new BorderLayout());
+            chatPanel.setPreferredSize(new Dimension(255, 0));
+            chatPanel.setBackground(Theme.BG_SIDEBAR);
+            chatPanel.setBorder(BorderFactory.createMatteBorder(0, 1, 0, 0, Theme.BORDER));
+            JLabel chatTitle = new JLabel("CHAT NHÓM (PUB/SUB)");
+            chatTitle.setFont(new Font("Segoe UI", Font.BOLD, 11));
+            chatTitle.setForeground(Theme.TEXT_SECONDARY);
+            chatTitle.setOpaque(true);
+            chatTitle.setBackground(new Color(17, 25, 40));
+            chatTitle.setBorder(BorderFactory.createCompoundBorder(
+                    BorderFactory.createMatteBorder(0, 0, 1, 0, Theme.BORDER),
+                    new EmptyBorder(8, 12, 8, 12)));
+            chatPanel.add(chatTitle, BorderLayout.NORTH);
+
+            chatLog.setEditable(false);
+            chatLog.setBackground(Theme.BG_SIDEBAR);
+            chatLog.setForeground(Theme.TEXT_PRIMARY);
+            chatLog.setFont(new Font("Segoe UI", Font.PLAIN, 12));
+            chatLog.setBorder(new EmptyBorder(8, 10, 8, 10));
+            chatPanel.add(Theme.darkScrollPane(chatLog), BorderLayout.CENTER);
+
+            JPanel chatInputRow = new JPanel(new BorderLayout(6, 0));
+            chatInputRow.setBackground(new Color(17, 25, 40));
+            chatInputRow.setBorder(BorderFactory.createCompoundBorder(
+                    BorderFactory.createMatteBorder(1, 0, 0, 0, Theme.BORDER),
+                    new EmptyBorder(7, 8, 7, 8)));
+            txtChat.setEnabled(false);
+            btnChatSend.setEnabled(false);
+            btnChatSend.setBorder(new EmptyBorder(5, 12, 5, 12));
+            chatInputRow.add(txtChat, BorderLayout.CENTER);
+            chatInputRow.add(btnChatSend, BorderLayout.EAST);
+            chatPanel.add(chatInputRow, BorderLayout.SOUTH);
+
+            JPanel centerSplit = new JPanel(new BorderLayout());
+            centerSplit.setOpaque(false);
+            centerSplit.add(scroll, BorderLayout.CENTER);
+            centerSplit.add(chatPanel, BorderLayout.EAST);
+            add(centerSplit, BorderLayout.CENTER);
+
+            ActionListener sendChat = ev -> {
+                String msg = txtChat.getText().trim();
+                if (msg.isEmpty() || currentDocId <= 0) return;
+                txtChat.setText("");
+                ws.requestAsync(JsonUtil.obj("type", Protocol.MSG_CHAT_SEND, "docId", currentDocId, "text", msg));
+            };
+            txtChat.addActionListener(sendChat);
+            btnChatSend.addActionListener(sendChat);
 
             JPanel statusBar = new JPanel(new BorderLayout(12, 0));
             statusBar.setBackground(new Color(17, 25, 40));
@@ -1919,6 +2030,20 @@ public class MainCommanderFrame extends JFrame {
             add(statusBar, BorderLayout.SOUTH);
 
             btnSnapshot.addActionListener(e -> saveSnapshot());
+            btnSaveLocal.addActionListener(e -> {
+                if (currentDocId <= 0) return;
+                JFileChooser chooser = new JFileChooser();
+                chooser.setSelectedFile(new File(currentDocName.isEmpty() ? "document.txt" : currentDocName));
+                if (chooser.showSaveDialog(CollabEditorPanel.this) == JFileChooser.APPROVE_OPTION) {
+                    try {
+                        Files.writeString(chooser.getSelectedFile().toPath(), lastSyncedText, java.nio.charset.StandardCharsets.UTF_8);
+                        JOptionPane.showMessageDialog(CollabEditorPanel.this,
+                                "Đã lưu về máy tại:\n" + chooser.getSelectedFile().getAbsolutePath());
+                    } catch (IOException ex) {
+                        JOptionPane.showMessageDialog(CollabEditorPanel.this, "Lỗi lưu file: " + ex.getMessage(), "Lỗi", JOptionPane.ERROR_MESSAGE);
+                    }
+                }
+            });
             btnHistory.addActionListener(e -> {
                 if (currentDocId > 0) {
                     new VersionHistoryDialog(owner, ws, currentDocId, currentDocName, lastSyncedText, isWritable()).setVisible(true);
@@ -1938,7 +2063,20 @@ public class MainCommanderFrame extends JFrame {
                 @Override public void changedUpdate(DocumentEvent e) {}
             });
             editor.addCaretListener(e -> {
-                if (currentDocId > 0 && udp != null) udp.sendCursor(username, currentDocId, e.getDot());
+                if (currentDocId <= 0) return;
+                int caret = e.getDot();
+                if (udp != null) udp.sendCursor(username, currentDocId, caret);
+                String t = editor.getText();
+                int pos = Math.max(0, Math.min(caret, t.length()));
+                int line = 1, lastNl = -1;
+                for (int i = 0; i < pos; i++) {
+                    if (t.charAt(i) == '\n') { line++; lastNl = i; }
+                }
+                int col = pos - lastNl;
+                try {
+                    ws.sendFireAndForget(JsonUtil.obj("type", Protocol.MSG_CURSOR_MOVE,
+                            "docId", currentDocId, "caret", caret, "line", line, "col", col));
+                } catch (Exception ignored) {}
             });
         }
 
@@ -1984,12 +2122,20 @@ public class MainCommanderFrame extends JFrame {
             lblRevBadge.setForeground(new Color(147, 197, 253));
             updatePermissionBadge();
 
-            boolean writable = isWritable();
+            boolean readOnlyPreview = Boolean.TRUE.equals(state.get("readOnlyPreview"));
+            boolean writable = isWritable() && !readOnlyPreview;
             editor.setEnabled(true);
             editor.setEditable(writable);
             btnSnapshot.setEnabled(writable);
+            btnSaveLocal.setEnabled(true);
             btnHistory.setEnabled(true);
-            btnShare.setEnabled(true);
+            btnShare.setEnabled(isAdmin);
+            btnShare.setVisible(isAdmin);
+            txtChat.setEnabled(true);
+            btnChatSend.setEnabled(true);
+            if ("WORD".equals(currentDocType)) {
+                lblPermBadge.setText("WORD • " + currentPerm);
+            }
 
             applyingRemote = true;
             try {
@@ -2002,6 +2148,16 @@ public class MainCommanderFrame extends JFrame {
                 applyingRemote = false;
             }
             applySyntaxHighlight();
+            if (state.containsKey("chatHistory")) {
+                chatLog.setText("");
+                for (Object co : (List<Object>) state.getOrDefault("chatHistory", List.of())) {
+                    Map<String, Object> cm = (Map<String, Object>) co;
+                    appendChat(JsonUtil.getString(cm, "username", "?"),
+                            JsonUtil.getString(cm, "text", ""),
+                            JsonUtil.getString(cm, "time", ""),
+                            JsonUtil.getString(cm, "color", "#3B82F6"));
+                }
+            }
             updatePresence((List<Object>) state.getOrDefault("users", List.of()));
         }
 
@@ -2079,6 +2235,21 @@ public class MainCommanderFrame extends JFrame {
                     applyingRemote = false;
                 }
                 applySyntaxHighlight();
+            } else if (Protocol.MSG_CHAT_MSG.equals(type)) {
+                appendChat(JsonUtil.getString(msg, "username", "?"),
+                        JsonUtil.getString(msg, "text", ""),
+                        JsonUtil.getString(msg, "time", ""),
+                        JsonUtil.getString(msg, "color", "#3B82F6"));
+            } else if (Protocol.MSG_CURSOR_MOVE.equals(type)) {
+                String u = JsonUtil.getString(msg, "username", "");
+                if (!u.isEmpty() && !u.equals(username)) {
+                    remoteCursors.put(u, new CursorInfo(
+                            JsonUtil.getInt(msg, "caret", 0),
+                            JsonUtil.getInt(msg, "line", 1),
+                            JsonUtil.getInt(msg, "col", 1),
+                            JsonUtil.getString(msg, "color", Protocol.userColor(u))));
+                    updateCursorsLabel();
+                }
             }
         }
 
@@ -2086,9 +2257,31 @@ public class MainCommanderFrame extends JFrame {
             if (JsonUtil.getLong(msg, "docId", -1) != currentDocId) return;
             String u = JsonUtil.getString(msg, "username", "");
             if (!u.isEmpty() && !u.equals(username)) {
-                remoteCursors.put(u, JsonUtil.getInt(msg, "caret", 0));
+                int caret = JsonUtil.getInt(msg, "caret", 0);
+                int line = 1, lastNl = -1;
+                int max = Math.min(caret, lastSyncedText.length());
+                for (int i = 0; i < max; i++) if (lastSyncedText.charAt(i) == '\n') { line++; lastNl = i; }
+                remoteCursors.put(u, new CursorInfo(caret, line, Math.max(1, max - lastNl), Protocol.userColor(u)));
                 updateCursorsLabel();
             }
+        }
+
+        private void appendChat(String user, String text, String time, String colorHex) {
+            StyledDocument d = chatLog.getStyledDocument();
+            try {
+                SimpleAttributeSet nameStyle = new SimpleAttributeSet();
+                StyleConstants.setForeground(nameStyle, Color.decode(colorHex));
+                StyleConstants.setBold(nameStyle, true);
+                SimpleAttributeSet timeStyle = new SimpleAttributeSet();
+                StyleConstants.setForeground(timeStyle, Theme.TEXT_MUTED);
+                StyleConstants.setFontSize(timeStyle, 10);
+                SimpleAttributeSet bodyStyle = new SimpleAttributeSet();
+                StyleConstants.setForeground(bodyStyle, Theme.TEXT_PRIMARY);
+                d.insertString(d.getLength(), user + " ", nameStyle);
+                d.insertString(d.getLength(), time + "\n", timeStyle);
+                d.insertString(d.getLength(), text + "\n\n", bodyStyle);
+                chatLog.setCaretPosition(d.getLength());
+            } catch (Exception ignored) {}
         }
 
         private void updatePresence(List<Object> users) {
@@ -2098,10 +2291,29 @@ public class MainCommanderFrame extends JFrame {
         }
 
         private void updateCursorsLabel() {
-            if (remoteCursors.isEmpty()) { lblCursors.setText("UDP Cursors: -"); return; }
-            StringBuilder sb = new StringBuilder("UDP Cursors: ");
-            remoteCursors.forEach((u, p) -> sb.append(u).append("@").append(p).append("  "));
-            lblCursors.setText(sb.toString().trim());
+            Highlighter hl = editor.getHighlighter();
+            for (Object tag : cursorHighlights) hl.removeHighlight(tag);
+            cursorHighlights.clear();
+
+            if (remoteCursors.isEmpty()) { lblCursors.setText("Con trỏ: -"); return; }
+            StringBuilder html = new StringBuilder("<html>");
+            int len = editor.getDocument().getLength();
+            for (Map.Entry<String, CursorInfo> e : remoteCursors.entrySet()) {
+                CursorInfo ci = e.getValue();
+                html.append("<span style='color:").append(ci.colorHex()).append("'>●</span> ")
+                    .append(e.getKey()).append(" D").append(ci.line()).append(":").append(ci.col()).append("&nbsp;&nbsp;");
+                try {
+                    Color base = Color.decode(ci.colorHex());
+                    Color tint = new Color(base.getRed(), base.getGreen(), base.getBlue(), 70);
+                    int p = Math.max(0, Math.min(ci.caret(), Math.max(0, len - 1)));
+                    int end = Math.min(len, p + 1);
+                    if (end > p) {
+                        cursorHighlights.add(hl.addHighlight(p, end, new DefaultHighlighter.DefaultHighlightPainter(tint)));
+                    }
+                } catch (Exception ignored) {}
+            }
+            html.append("</html>");
+            lblCursors.setText(html.toString());
         }
 
         private void updateLineNumbers() {
@@ -2186,6 +2398,7 @@ public class MainCommanderFrame extends JFrame {
         private final JSpinner spnWidth = new JSpinner(new SpinnerNumberModel(3, 1, 16, 1));
         private final JButton btnClear = Theme.dangerButton("Xóa hết");
         private final JButton btnShare = Theme.secondaryButton("Phân quyền");
+        private final boolean isAdmin;
 
         private long currentDocId = -1;
         private String currentDocName = "";
@@ -2195,9 +2408,10 @@ public class MainCommanderFrame extends JFrame {
         private final List<Map<String, Object>> elements = new ArrayList<>();
         private final List<JButton> toolBtns = new ArrayList<>();
 
-        public WhiteboardPanel(Frame owner, WsClient ws) {
+        public WhiteboardPanel(Frame owner, WsClient ws, boolean isAdmin) {
             this.owner = owner;
             this.ws = ws;
+            this.isAdmin = isAdmin;
             setLayout(new BorderLayout());
             setOpaque(false);
             buildUi();
@@ -2265,6 +2479,7 @@ public class MainCommanderFrame extends JFrame {
             tools.add(spnWidth);
             btnClear.setBorder(new EmptyBorder(5, 10, 5, 10));
             btnShare.setBorder(new EmptyBorder(5, 10, 5, 10));
+            btnShare.setVisible(isAdmin);
             tools.add(btnClear);
             tools.add(btnShare);
             top.add(tools, BorderLayout.EAST);
@@ -2340,7 +2555,8 @@ public class MainCommanderFrame extends JFrame {
             else { lblPerm.setBackground(new Color(120, 53, 15)); lblPerm.setForeground(new Color(252, 211, 77)); }
 
             btnClear.setEnabled(isWritable());
-            btnShare.setEnabled(true);
+            btnShare.setEnabled(isAdmin);
+            btnShare.setVisible(isAdmin);
             elements.clear();
             for (Object o : (List<Object>) state.getOrDefault("elements", List.of())) elements.add((Map<String, Object>) o);
             updatePresence((List<Object>) state.getOrDefault("users", List.of()));
@@ -2359,7 +2575,16 @@ public class MainCommanderFrame extends JFrame {
             if (docId != currentDocId) return;
             if (Protocol.MSG_WB_OP.equals(type)) {
                 Map<String, Object> el = (Map<String, Object>) msg.get("element");
-                if (el != null) { elements.add(el); canvas.repaint(); }
+                if (el != null) {
+                    String uuid = JsonUtil.getString(el, "elementUuid", "");
+                    if (JsonUtil.getBoolean(el, "deleted", false)) {
+                        elements.removeIf(e -> uuid.equals(JsonUtil.getString(e, "elementUuid", "")));
+                    } else {
+                        elements.removeIf(e -> uuid.equals(JsonUtil.getString(e, "elementUuid", "")));
+                        elements.add(el);
+                    }
+                    canvas.repaint();
+                }
             } else if (Protocol.MSG_WB_CLEAR.equals(type)) {
                 elements.clear(); canvas.repaint();
             }

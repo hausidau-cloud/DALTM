@@ -1,0 +1,105 @@
+================================================================
+  TONG HOP DU AN: COLLABCOMMANDER (CMP180 - LAP TRINH MANG)
+  Total Commander 2 khung + Cong tac thoi gian thuc (Desktop + Web)
+================================================================
+
+1. KIEN TRUC & CONG NGHE
+------------------------
+- Ngon ngu     : Java SE 22 (Apache NetBeans / Maven) + HTML/CSS/JS thuan
+- Cau truc gon : 3 package / 10 file Java chinh + 1 file TestRunner + web/
+  + common/ : CoreUtils.java, OtEngine.java
+  + server/ : ServerMain.java, DataStore.java, Services.java, NetworkServers.java
+  + client/ : ClientMain.java, NetworkClients.java, LoginFrame.java, MainCommanderFrame.java
+- Giao thuc mang (5 dich vu song song):
+  + WebSocket RFC 6455 (8080, ws:// hoac wss://) : OT, Pub/Sub, Chat, Whiteboard, RBAC
+  + Web HTTP/HTTPS     (8081, JDK HttpServer)     : Giao dien Web + /api/config, /api/upload, /api/download
+  + TCP File Server    (9090, plain hoac TLS SSL) : Upload/Download chunk 64KB + SHA-256
+  + UDP Presence       (9876)                     : Heartbeat & con tro realtime
+  + Multicast LAN      (239.255.10.10:9888, TTL=1): Tu dong tim Server trong mang LAN
+
+2. CO SO DU LIEU CHUAN 3NF -> DA CHUYEN SANG MYSQL 8.0
+------------------------------------------------------
+- File SQL duy nhat : sql/CollabCommander_MySQL.sql (InnoDB, utf8mb4, idempotent)
+- JDBC Driver       : lib/mysql-connector-j-8.4.0.jar (da khai bao trong pom.xml)
+- 11 bang chuan 3NF :
+  1) roles                  2) users                  3) auth_sessions
+  4) workspaces             5) documents              6) permission_levels
+  7) document_permissions   8) document_versions      9) document_operations
+  10) whiteboard_elements   11) audit_logs
+- Cach bat MySQL 8.0 that (tren may da co service MySQL80 Running port 3306):
+  Buoc 1: Import DB (nhap mat khau root MySQL cua ban khi duoc hoi):
+          "C:\Program Files\MySQL\MySQL Server 8.0\bin\mysql.exe" -u root -p < sql\CollabCommander_MySQL.sql
+          (hoac mo sql\CollabCommander_MySQL.sql trong MySQL Workbench -> Execute)
+  Buoc 2: Mo file config\db.properties, doi:
+          db.mode=jdbc
+          jdbc.user=root
+          jdbc.password=MAT_KHAU_ROOT_CUA_BAN
+  Buoc 3: Chay lai Server (mac dinh hien de db.mode=embedded de chay ngay khong lo loi mat khau).
+
+3. BAO MAT DUONG TRUYEN (PBKDF2 + SHA-256 + AES-256-GCM + TLS/SSL)
+------------------------------------------------------------------
+- Mat khau DB  : Bam PBKDF2-HMAC-SHA256 (65,536 vong + salt ngau nhien)
+- Phien login  : Token ngau nhien, luu ban bam SHA-256 trong auth_sessions
+- Toan ven file: Kiem tra SHA-256 khi upload/download qua TCP & Web HTTP
+- AES-256-GCM  : Co ham encryptAesGcm / decryptAesGcm (chong sua doi du lieu bang GCM tag)
+- TLS/SSL      : Chung chi self-signed san tai cert/collab_keystore.p12 (pass: collab123)
+  -> Doi tls.enabled=true trong config/db.properties de bat dong loat wss://, https:// va SSLSocket TCP.
+
+4. TINH NANG MOI DA HOAN THIEN (DESKTOP & WEB)
+----------------------------------------------
+- Chat nhom realtime (Pub/Sub theo tai lieu dang mo): ca Swing va Web.
+- Con tro mau (Colored Cursors): hien thi dong:cot & mau rieng tung nguoi tren ca Swing (highlight) & Web (badge).
+- Web Editor to mau cu phap Java (VS Code One Dark overlay, dong bo cuon).
+- Web nut "Chon thu muc Local" (showDirectoryPicker + fallback webkitdirectory):
+  mo giao dien 2 khung Total Commander (Local <-> Remote) ngay tren Chrome & Upload 1 click.
+- Whiteboard dong bo 2 chieu (PEN/LINE/RECT/OVAL/TEXT/TAY ERASER/Hoan tac Ctrl+Z/Xoa het).
+- Don gon unused imports trong cac file Java chinh va TestRunner.
+- Dong goi san:
+  + Executable JAR : target/CollabCommander-1.0.0.jar (304 KB, Class-Path: lib/mysql-connector-j-8.4.0.jar)
+  + Docker         : Dockerfile + docker-compose.yml (kem MySQL 8.0 tu khoi tao SQL)
+
+5. TAI KHOAN NHOM
+-----------------
+- admin / admin123  (ADMIN - OWNER moi tai lieu, duy nhat chinh Phan quyen)
+- hieu  / hieu123   (EDITOR - Hieu)
+- cuong / cuong123  (EDITOR - Cuong)
+- hau   / hau123    (VIEWER - Hau, chi xem mac dinh)
+
+6. LENH CHAY & DONG GOI
+-----------------------
+- Build + Test (10/10) + Tao JAR : .\run-tests.bat
+- Chay Server (tu thu muc du an) : .\run-server.bat
+  hoac                           : java -Dfile.encoding=UTF-8 -jar target\CollabCommander-1.0.0.jar
+- Chay Desktop Client (Swing)    : .\run-client.bat
+- Mo Web Client                  : http://localhost:8081  (hoac https://localhost:8081 khi tls.enabled=true)
+- Chay bang Docker (kem MySQL 8) : docker compose up --build
+
+7. KET QUA KIEM THU TU DONG (MOI NHAT)
+--------------------------------------
+- .\run-tests.bat       : 10 passed, 0 failed (exit code 0)
+  [PASS] JsonUtil UTF-8 & Escape Round-trip
+  [PASS] SecurityUtils PBKDF2 & SHA-256
+  [PASS] OT Exact Convergence (4 pairs + DELETE split)
+  [PASS] OT Fuzz Convergence (1,000 random trials)
+  [PASS] TextDiff Line Diff
+  [PASS] RFC 6455 WebSocket Framing (7/16/64-bit + UTF-8)
+  [PASS] EmbeddedDataStore 3NF FK/UK & Persistence
+  [PASS] AES-256-GCM Encrypt/Decrypt & Tamper Check
+  [PASS] E2E Integration (WS + OT + PubSub + Chat + Cursor + RBAC + WB + TCP + UDP + Web)
+  [PASS] TLS/SSL Encrypted Server (wss:// + https:// + SSLSocket)
+- node --check web\app.js : VALID
+- JAR packaged            : target\CollabCommander-1.0.0.jar (304,356 bytes)
+
+8. TRUY VAN DEMO MYSQL WORKBENCH KHI CHAM BAI
+---------------------------------------------
+USE CollabCommander;
+SELECT doc_id, parent_doc_id, doc_name, doc_type, current_revision FROM documents WHERE is_deleted = 0;
+SELECT log_id, user_id, action_code, source_ip, detail_message, created_at FROM audit_logs ORDER BY log_id DESC LIMIT 10;
+SELECT doc_id, server_revision, op_type, position_index, payload_text, created_at FROM document_operations ORDER BY op_id DESC LIMIT 10;
+
+9. LUU Y NHỎ
+------------
+- Cac thay doi nay chua commit/push len GitHub (DALTM). Nhắc kiem tra KHONG commit mat khau MySQL that.
+- File cu lib/mssql-jdbc_auth-12.6.1.x64.dll co the dang bi tien trinh cu giu -> tat NetBeans/Server cu roi xoa tay neu muon sach han.
+- Chua chay truc tiep import MySQL do tai khoan root MySQL tren may co dat mat khau rieng (khong tu do mat khau).
+================================================================

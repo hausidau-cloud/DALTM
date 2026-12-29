@@ -2,25 +2,14 @@ package com.collabcommander.server;
 
 import com.collabcommander.common.CoreUtils.JsonUtil;
 import com.collabcommander.common.CoreUtils.Models.*;
-import com.collabcommander.common.CoreUtils.Protocol.FileTransferHeader;
-import com.collabcommander.common.CoreUtils.Protocol.FileTransferResponse;
-import com.collabcommander.common.CoreUtils.Protocol.TcpCommand;
-import com.collabcommander.common.CoreUtils.Protocol;
 import com.collabcommander.common.CoreUtils.SecurityUtils;
 import com.collabcommander.common.OtEngine.OtTransformer;
-import com.collabcommander.common.OtEngine.TextDiff;
 import com.collabcommander.common.OtEngine.TextOp;
-import com.collabcommander.server.DataStore.EmbeddedDataStore;
-import com.collabcommander.server.DataStore.JdbcDataStore;
-import com.collabcommander.server.DataStore;
-import com.collabcommander.server.NetworkServers.*;
-import com.collabcommander.server.Services.*;
+import com.collabcommander.server.NetworkServers.ClientSession;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
-import java.util.List;
-import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArraySet;
 
@@ -130,13 +119,14 @@ public final class Services {
             if (isSystemAdmin(user)) {
                 return store.findPermissionLevelByCode("OWNER");
             }
-            Optional<DocumentRecord> docOpt = store.findDocumentById(docId);
-            if (docOpt.isPresent() && docOpt.get().ownerId() == user.userId()) {
-                return store.findPermissionLevelByCode("OWNER");
-            }
+            // Explicit per-file permission set by ADMIN ALWAYS takes precedence
             Optional<DocumentPermission> dp = store.findPermission(docId, user.userId());
             if (dp.isPresent()) {
                 return store.findPermissionLevelById(dp.get().permLevelId());
+            }
+            Optional<DocumentRecord> docOpt = store.findDocumentById(docId);
+            if (docOpt.isPresent() && docOpt.get().ownerId() == user.userId()) {
+                return store.findPermissionLevelByCode("EDITOR");
             }
             // Fallback: inherit read permission if parent folder grants permission
             if (docOpt.isPresent() && docOpt.get().parentDocId() != null) {
@@ -158,7 +148,7 @@ public final class Services {
         }
 
         public boolean canShare(User user, long docId) {
-            return effectivePermission(user, docId).map(PermissionLevel::canShare).orElse(false);
+            return isSystemAdmin(user);
         }
 
         public boolean canDelete(User user, long docId) {
@@ -166,8 +156,8 @@ public final class Services {
         }
 
         public void setPermission(User actor, long docId, long targetUserId, String permCode, String clientIp) {
-            if (!canShare(actor, docId)) {
-                throw new SecurityException("Bạn không có quyền chia sẻ/phân quyền tài liệu này (cần quyền OWNER).");
+            if (!isSystemAdmin(actor)) {
+                throw new SecurityException("Chỉ tài khoản ADMIN mới được chỉnh phân quyền tài liệu.");
             }
             PermissionLevel level = store.findPermissionLevelByCode(permCode.toUpperCase())
                     .orElseThrow(() -> new IllegalArgumentException("Mức quyền không hợp lệ: " + permCode));
@@ -225,6 +215,10 @@ public final class Services {
         public static DocType detectDocType(String fileName) {
             String lower = fileName.toLowerCase();
             if (lower.endsWith(".wb")) return DocType.WHITEBOARD;
+            if (lower.endsWith(".doc") || lower.endsWith(".docx") || lower.endsWith(".rtf")) return DocType.WORD;
+            if (lower.endsWith(".pdf")) return DocType.PDF;
+            if (lower.endsWith(".xls") || lower.endsWith(".xlsx")) return DocType.EXCEL;
+            if (lower.endsWith(".ppt") || lower.endsWith(".pptx")) return DocType.POWERPOINT;
             if (lower.endsWith(".java") || lower.endsWith(".py") || lower.endsWith(".js") || lower.endsWith(".ts")
                     || lower.endsWith(".c") || lower.endsWith(".cpp") || lower.endsWith(".cs") || lower.endsWith(".sql")
                     || lower.endsWith(".html") || lower.endsWith(".css") || lower.endsWith(".xml") || lower.endsWith(".json")) {
@@ -238,13 +232,64 @@ public final class Services {
         }
 
         public static String detectMimeType(DocType type, String fileName) {
+            String l = fileName == null ? "" : fileName.toLowerCase();
             return switch (type) {
                 case FOLDER -> "inode/directory";
                 case WHITEBOARD -> "application/x-whiteboard";
-                case TEXT -> "text/plain";
-                case CODE -> fileName.toLowerCase().endsWith(".java") ? "text/x-java-source" : "text/plain";
+                case WORD -> l.endsWith(".doc") ? "application/msword"
+                        : "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+                case PDF -> "application/pdf";
+                case EXCEL -> l.endsWith(".xls") ? "application/vnd.ms-excel"
+                        : "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+                case POWERPOINT -> l.endsWith(".ppt") ? "application/vnd.ms-powerpoint"
+                        : "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+                case TEXT -> l.endsWith(".csv") ? "text/csv" : l.endsWith(".md") ? "text/markdown" : "text/plain";
+                case CODE -> l.endsWith(".java") ? "text/x-java-source"
+                        : l.endsWith(".html") ? "text/html"
+                        : l.endsWith(".json") ? "application/json"
+                        : l.endsWith(".js") ? "application/javascript"
+                        : l.endsWith(".css") ? "text/css" : "text/plain";
                 case BINARY -> "application/octet-stream";
             };
+        }
+
+        private static byte[] buildMinimalPdfBytes(String title) {
+            String safe = title.replaceAll("[^\\x20-\\x7E]", " ").replace("(", "[").replace(")", "]");
+            String stream = "BT /F1 16 Tf 50 760 Td (" + safe + ") Tj 0 -28 Td /F1 11 Tf (Created with CollabCommander CMP180) Tj ET";
+            String pdf = "%PDF-1.4\n"
+                    + "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+                    + "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+                    + "3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj\n"
+                    + "4 0 obj << /Length " + stream.length() + " >> stream\n" + stream + "\nendstream endobj\n"
+                    + "5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n"
+                    + "xref\n0 6\n0000000000 65535 f \ntrailer << /Size 6 /Root 1 0 R >>\nstartxref\n0\n%%EOF\n";
+            return pdf.getBytes(StandardCharsets.ISO_8859_1);
+        }
+
+        private static byte[] buildMinimalDocxBytes(String text) throws IOException {
+            String body = (text == null || text.isBlank() ? "Tai lieu Word - CollabCommander (CMP180)" : text)
+                    .replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+            java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+            try (java.util.zip.ZipOutputStream zos = new java.util.zip.ZipOutputStream(baos)) {
+                addZipEntry(zos, "[Content_Types].xml",
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+                        + "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+                        + "<Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+                        + "<Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/></Types>");
+                addZipEntry(zos, "_rels/.rels",
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+                        + "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/></Relationships>");
+                addZipEntry(zos, "word/document.xml",
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+                        + "<w:body><w:p><w:r><w:t>" + body + "</w:t></w:r></w:p></w:body></w:document>");
+            }
+            return baos.toByteArray();
+        }
+
+        private static void addZipEntry(java.util.zip.ZipOutputStream zos, String name, String xml) throws IOException {
+            zos.putNextEntry(new java.util.zip.ZipEntry(name));
+            zos.write(xml.getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
         }
 
         public DocumentRecord createFolderOrDoc(User actor, long workspaceId, Long parentDocId,
@@ -253,9 +298,12 @@ public final class Services {
                 throw new SecurityException("Bạn không có quyền tạo tài liệu trong thư mục này.");
             }
             String safeName = sanitizeFileName(name);
-            if (type == DocType.WHITEBOARD && !safeName.toLowerCase().endsWith(".wb")) {
-                safeName = safeName + ".wb";
-            }
+            String lower = safeName.toLowerCase();
+            if (type == DocType.WHITEBOARD && !lower.endsWith(".wb")) safeName += ".wb";
+            else if (type == DocType.WORD && !lower.endsWith(".docx") && !lower.endsWith(".doc") && !lower.endsWith(".rtf")) safeName += ".docx";
+            else if (type == DocType.PDF && !lower.endsWith(".pdf")) safeName += ".pdf";
+            else if (type == DocType.EXCEL && !lower.endsWith(".xlsx") && !lower.endsWith(".xls") && !lower.endsWith(".csv")) safeName += ".xlsx";
+            else if (type == DocType.POWERPOINT && !lower.endsWith(".pptx") && !lower.endsWith(".ppt")) safeName += ".pptx";
             Optional<DocumentRecord> existing = store.findDocumentByName(workspaceId, parentDocId, safeName);
             if (existing.isPresent()) {
                 throw new IllegalArgumentException("Tên đã tồn tại trong thư mục: " + safeName);
@@ -268,25 +316,31 @@ public final class Services {
                 Files.createDirectories(fullPath);
             } else {
                 Files.createDirectories(fullPath.getParent());
-                String content = initialContent == null ? "" : initialContent;
-                byte[] bytes = content.getBytes(StandardCharsets.UTF_8);
+                byte[] bytes;
+                if (type == DocType.PDF) {
+                    bytes = buildMinimalPdfBytes(safeName);
+                } else if (type == DocType.WORD && safeName.toLowerCase().endsWith(".docx")) {
+                    bytes = buildMinimalDocxBytes(initialContent);
+                } else {
+                    String content = initialContent == null ? "" : initialContent;
+                    bytes = content.getBytes(StandardCharsets.UTF_8);
+                }
                 Files.write(fullPath, bytes);
                 size = bytes.length;
                 sha = SecurityUtils.sha256Bytes(bytes);
             }
             DocumentRecord doc = store.createDocument(workspaceId, parentDocId, safeName, type,
                     detectMimeType(type, safeName), relPath, size, sha, actor.userId());
-            // Grant OWNER to creator and EDITOR to active members? Creator gets OWNER; admin always has OWNER.
-            PermissionLevel ownerLvl = store.findPermissionLevelByCode("OWNER").orElseThrow();
-            store.upsertPermission(doc.docId(), actor.userId(), ownerLvl.permLevelId(), actor.userId());
-            // Make workspace items visible to existing members as EDITOR so team collab works smoothly
+            // Make creator EDITOR (only ADMIN is OWNER & manages permissions per file)
+            PermissionLevel initLvl = store.findPermissionLevelByCode(rbac.isSystemAdmin(actor) ? "OWNER" : "EDITOR").orElseThrow();
+            store.upsertPermission(doc.docId(), actor.userId(), initLvl.permLevelId(), actor.userId());
             PermissionLevel editorLvl = store.findPermissionLevelByCode("EDITOR").orElseThrow();
             for (User u : store.listAllUsers()) {
                 if (u.userId() != actor.userId()) {
                     store.upsertPermission(doc.docId(), u.userId(), editorLvl.permLevelId(), actor.userId());
                 }
             }
-            if (type == DocType.TEXT || type == DocType.CODE) {
+            if (type == DocType.TEXT || type == DocType.CODE || type == DocType.WORD) {
                 String content = initialContent == null ? "" : initialContent;
                 store.createVersion(doc.docId(), 0, content, sha, "Khởi tạo tài liệu", actor.userId());
             }
@@ -332,6 +386,9 @@ public final class Services {
             if (doc.storagePath() != null) {
                 Path p = resolveStoragePath(doc.storagePath());
                 if (Files.exists(p) && Files.isRegularFile(p)) {
+                    if (doc.docType() == DocType.WORD && doc.docName().toLowerCase().endsWith(".docx")) {
+                        return extractDocxPreviewText(p);
+                    }
                     try {
                         return Files.readString(p, StandardCharsets.UTF_8);
                     } catch (IOException ignored) {}
@@ -340,15 +397,110 @@ public final class Services {
             return store.findLatestVersion(doc.docId()).map(DocumentVersion::snapshotContent).orElse("");
         }
 
+        public static String extractDocxPreviewText(Path docxPath) {
+            try (java.util.zip.ZipFile zf = new java.util.zip.ZipFile(docxPath.toFile())) {
+                java.util.zip.ZipEntry entry = zf.getEntry("word/document.xml");
+                if (entry == null) return "[Không tìm thấy word/document.xml trong file Word]";
+                String xml;
+                try (java.io.InputStream in = zf.getInputStream(entry)) {
+                    xml = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+                }
+                // Preserve paragraph/tab/line-break structure cleanly without external XML libs
+                String withBreaks = xml
+                        .replaceAll("</w:p>", "\n")
+                        .replaceAll("<w:br[^>]*/>", "\n")
+                        .replaceAll("<w:tab[^>]*/>", "\t")
+                        .replaceAll("<[^>]+>", "");
+                String decoded = withBreaks
+                        .replace("&amp;", "&")
+                        .replace("&lt;", "<")
+                        .replace("&gt;", ">")
+                        .replace("&quot;", "\"")
+                        .replace("&apos;", "'")
+                        .replaceAll("\\n{3,}", "\n\n")
+                        .trim();
+                return decoded.isEmpty() ? "[File Word trống]" : decoded;
+            } catch (Exception e) {
+                return "[Không đọc được nội dung xem trước Word: " + e.getMessage() + "]";
+            }
+        }
+
         public void writeTextContent(DocumentRecord doc, String content) {
             if (doc.storagePath() == null) return;
             try {
                 Path p = resolveStoragePath(doc.storagePath());
                 Files.createDirectories(p.getParent());
-                Files.writeString(p, content == null ? "" : content, StandardCharsets.UTF_8);
+                if (doc.docType() == DocType.WORD && doc.docName().toLowerCase().endsWith(".docx")) {
+                    writeDocxContent(p, content == null ? "" : content);
+                } else {
+                    Files.writeString(p, content == null ? "" : content, StandardCharsets.UTF_8);
+                }
             } catch (IOException e) {
                 throw new IllegalStateException("Không thể ghi file: " + doc.storagePath(), e);
             }
+        }
+
+        /** Updates word/document.xml inside a .docx ZIP atomically while preserving styles/rels/page setup. */
+        public static void writeDocxContent(Path docxPath, String text) throws IOException {
+            String safeText = text == null ? "" : text.replace("\r\n", "\n");
+            StringBuilder bodyXml = new StringBuilder();
+            for (String line : safeText.split("\n", -1)) {
+                String esc = line.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+                bodyXml.append("<w:p><w:r><w:t xml:space=\"preserve\">").append(esc).append("</w:t></w:r></w:p>");
+            }
+
+            if (!Files.exists(docxPath) || Files.size(docxPath) < 22) {
+                Files.write(docxPath, buildMinimalDocxBytes(safeText));
+                return;
+            }
+
+            Path tmp = docxPath.resolveSibling(docxPath.getFileName().toString() + ".docxtmp");
+            try (java.util.zip.ZipFile zf = new java.util.zip.ZipFile(docxPath.toFile());
+                 java.util.zip.ZipOutputStream zos = new java.util.zip.ZipOutputStream(Files.newOutputStream(tmp))) {
+                String sectPr = "";
+                java.util.zip.ZipEntry docEntry = zf.getEntry("word/document.xml");
+                if (docEntry != null) {
+                    try (java.io.InputStream in = zf.getInputStream(docEntry)) {
+                        String oldXml = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+                        int spStart = oldXml.lastIndexOf("<w:sectPr");
+                        int spEnd = oldXml.lastIndexOf("</w:sectPr>");
+                        if (spStart >= 0 && spEnd > spStart) {
+                            sectPr = oldXml.substring(spStart, spEnd + "</w:sectPr>".length());
+                        }
+                    }
+                }
+                String newDocXml = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+                        + "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+                        + "<w:body>" + bodyXml + sectPr + "</w:body></w:document>";
+
+                java.util.Enumeration<? extends java.util.zip.ZipEntry> entries = zf.entries();
+                boolean wroteDoc = false;
+                while (entries.hasMoreElements()) {
+                    java.util.zip.ZipEntry e = entries.nextElement();
+                    java.util.zip.ZipEntry copy = new java.util.zip.ZipEntry(e.getName());
+                    zos.putNextEntry(copy);
+                    if ("word/document.xml".equals(e.getName())) {
+                        zos.write(newDocXml.getBytes(StandardCharsets.UTF_8));
+                        wroteDoc = true;
+                    } else {
+                        try (java.io.InputStream in = zf.getInputStream(e)) {
+                            in.transferTo(zos);
+                        }
+                    }
+                    zos.closeEntry();
+                }
+                if (!wroteDoc) {
+                    zos.putNextEntry(new java.util.zip.ZipEntry("word/document.xml"));
+                    zos.write(newDocXml.getBytes(StandardCharsets.UTF_8));
+                    zos.closeEntry();
+                }
+            } catch (Exception e) {
+                Files.deleteIfExists(tmp);
+                // Fallback to valid minimal docx if source was corrupted/non-zip
+                Files.write(docxPath, buildMinimalDocxBytes(safeText));
+                return;
+            }
+            Files.move(tmp, docxPath, StandardCopyOption.REPLACE_EXISTING);
         }
     }
 
@@ -548,13 +700,23 @@ public final class Services {
                     st.opsSinceSnapshot++;
                 }
 
-                // Keep disk copy & document metadata synced
+                // Keep disk copy & document metadata synced (using actual file bytes/SHA for .docx)
                 DocumentRecord doc = store.findDocumentById(docId).orElseThrow();
                 workspaceService.writeTextContent(doc, st.content);
+                long fileSize = st.content.getBytes(StandardCharsets.UTF_8).length;
+                String sha = SecurityUtils.sha256String(st.content);
+                if (doc.storagePath() != null && doc.docType() == DocType.WORD) {
+                    try {
+                        Path fp = workspaceService.resolveStoragePath(doc.storagePath());
+                        if (Files.exists(fp)) {
+                            fileSize = Files.size(fp);
+                            sha = SecurityUtils.sha256File(fp);
+                        }
+                    } catch (IOException ignored) {}
+                }
                 store.updateDocument(new DocumentRecord(
                         doc.docId(), doc.workspaceId(), doc.parentDocId(), doc.docName(), doc.docType(),
-                        doc.mimeType(), doc.storagePath(), st.content.getBytes(StandardCharsets.UTF_8).length,
-                        SecurityUtils.sha256String(st.content), st.revision, doc.ownerId(), false, doc.updatedAt()));
+                        doc.mimeType(), doc.storagePath(), fileSize, sha, st.revision, doc.ownerId(), false, doc.updatedAt()));
 
                 boolean snapshotSaved = false;
                 if (st.opsSinceSnapshot >= AUTO_SNAPSHOT_EVERY_OPS) {

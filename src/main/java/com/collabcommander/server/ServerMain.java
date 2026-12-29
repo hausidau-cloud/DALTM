@@ -1,18 +1,9 @@
 package com.collabcommander.server;
 
-import com.collabcommander.common.CoreUtils.JsonUtil;
-import com.collabcommander.common.CoreUtils.Models.*;
-import com.collabcommander.common.CoreUtils.Protocol.FileTransferHeader;
-import com.collabcommander.common.CoreUtils.Protocol.FileTransferResponse;
-import com.collabcommander.common.CoreUtils.Protocol.TcpCommand;
 import com.collabcommander.common.CoreUtils.Protocol;
 import com.collabcommander.common.CoreUtils.SecurityUtils;
-import com.collabcommander.common.OtEngine.OtTransformer;
-import com.collabcommander.common.OtEngine.TextDiff;
-import com.collabcommander.common.OtEngine.TextOp;
 import com.collabcommander.server.DataStore.EmbeddedDataStore;
 import com.collabcommander.server.DataStore.JdbcDataStore;
-import com.collabcommander.server.DataStore;
 import com.collabcommander.server.NetworkServers.*;
 import com.collabcommander.server.Services.*;
 import java.io.IOException;
@@ -21,30 +12,35 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Properties;
+import javax.net.ssl.SSLContext;
 
 /**
  * Entry point for CollabCommander Server.
- * Boots all 4 network subsystems:
- *   1. RFC 6455 WebSocket Server (port 8080) — realtime OT, Pub/Sub, Whiteboard, Auth/RBAC
- *   2. TCP Concurrent File Server (port 9090) — Total Commander chunked upload/download + SHA-256
- *   3. UDP Presence Server (port 9876) — low-latency cursor & online heartbeat
- *   4. Multicast LAN Announcer (239.255.10.10:9888, TTL=1) — auto-discovery
+ * Boots all 5 network subsystems:
+ *   1. RFC 6455 WebSocket Server (port 8080, ws:// or wss://) — realtime OT, Pub/Sub, Chat, Whiteboard, RBAC
+ *   2. Built-in Web HTTP/HTTPS Server (port 8081) — serves Midnight Slate Web Client + Upload/Download API
+ *   3. TCP Concurrent File Server (port 9090, plain or TLS) — Total Commander chunked upload/download + SHA-256
+ *   4. UDP Presence Server (port 9876) — low-latency cursor & online heartbeat
+ *   5. Multicast LAN Announcer (239.255.10.10:9888, TTL=1) — auto-discovery
  */
 public class ServerMain {
     private final DataStore store;
     private final Rfc6455WebSocketServer wsServer;
+    private final WebHttpServer webServer;
     private final FileTransferServer tcpServer;
     private final UdpPresenceServer udpServer;
     private final MulticastAnnouncer multicastAnnouncer;
+    private final boolean tlsEnabled;
+    private final boolean aesEnabled;
 
     public ServerMain(Properties cfg) {
         String mode = cfg.getProperty("db.mode", "embedded").trim();
         String storageRoot = cfg.getProperty("storage.root", "data/workspace_files").trim();
         if ("jdbc".equalsIgnoreCase(mode)) {
             this.store = new JdbcDataStore(
-                    cfg.getProperty("jdbc.driver", "com.microsoft.sqlserver.jdbc.SQLServerDriver"),
-                    cfg.getProperty("jdbc.url", "jdbc:sqlserver://localhost:1433;databaseName=CollabCommander;encrypt=true;trustServerCertificate=true"),
-                    cfg.getProperty("jdbc.user", "sa"),
+                    cfg.getProperty("jdbc.driver", "com.mysql.cj.jdbc.Driver"),
+                    cfg.getProperty("jdbc.url", "jdbc:mysql://localhost:3306/CollabCommander?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Ho_Chi_Minh&characterEncoding=UTF-8"),
+                    cfg.getProperty("jdbc.user", "root"),
                     cfg.getProperty("jdbc.password", ""),
                     storageRoot
             );
@@ -53,12 +49,23 @@ public class ServerMain {
         }
         this.store.init();
 
+        this.tlsEnabled = Boolean.parseBoolean(cfg.getProperty("tls.enabled", "false").trim());
+        this.aesEnabled = Boolean.parseBoolean(cfg.getProperty("security.aes.enabled", "true").trim());
+        SSLContext sslContext = null;
+        if (tlsEnabled) {
+            Path ksPath = Paths.get(cfg.getProperty("tls.keystore", "cert/collab_keystore.p12").trim());
+            String ksPass = cfg.getProperty("tls.password", "collab123");
+            sslContext = SecurityUtils.loadSslContext(ksPath, ksPass);
+        }
+
         int wsPort = Integer.parseInt(cfg.getProperty("server.ws.port", String.valueOf(Protocol.DEFAULT_WS_PORT)));
+        int webPort = Integer.parseInt(cfg.getProperty("server.web.port", "8081"));
         int tcpPort = Integer.parseInt(cfg.getProperty("server.tcp.port", String.valueOf(Protocol.DEFAULT_TCP_PORT)));
         int udpPort = Integer.parseInt(cfg.getProperty("server.udp.port", String.valueOf(Protocol.DEFAULT_UDP_PORT)));
         String mcGroup = cfg.getProperty("server.multicast.group", Protocol.DEFAULT_MULTICAST_GROUP);
         int mcPort = Integer.parseInt(cfg.getProperty("server.multicast.port", String.valueOf(Protocol.DEFAULT_MULTICAST_PORT)));
         int mcTtl = Integer.parseInt(cfg.getProperty("server.multicast.ttl", "1"));
+        String webRoot = cfg.getProperty("server.web.root", "web").trim();
 
         AuthService authService = new AuthService(store);
         RbacService rbacService = new RbacService(store);
@@ -68,20 +75,25 @@ public class ServerMain {
         PubSubBroker broker = new PubSubBroker();
 
         this.wsServer = new Rfc6455WebSocketServer(wsPort, store, authService, rbacService,
-                workspaceService, versionService, docManager, broker);
+                workspaceService, versionService, docManager, broker, sslContext);
+        this.webServer = new WebHttpServer(webPort, webRoot, store, authService, rbacService,
+                workspaceService, docManager, wsServer, tcpPort, udpPort, mcGroup, mcPort, sslContext, aesEnabled);
         this.tcpServer = new FileTransferServer(tcpPort, store, authService, rbacService,
-                workspaceService, docManager, wsServer);
+                workspaceService, docManager, wsServer, sslContext);
         this.udpServer = new UdpPresenceServer(udpPort);
         this.multicastAnnouncer = new MulticastAnnouncer(mcGroup, mcPort, mcTtl, wsPort, tcpPort, udpPort);
     }
 
     public void start() throws IOException {
         System.out.println("==========================================================");
-        System.out.println("  CollabCommander Server (CMP180 - Total Commander + Collab)");
-        System.out.println("  DataStore: " + store.getModeName());
-        System.out.println("  Demo users: admin/admin123 | alice/alice123 | bob/bob123 | viewer1/viewer123");
+        System.out.println("  CollabCommander Server (CMP180 - Desktop + Web Realtime)");
+        System.out.println("  DataStore : " + store.getModeName());
+        System.out.println("  Security  : TLS/SSL=" + (tlsEnabled ? "ON (wss/https/SSL)" : "OFF (dev)")
+                + " | AES-256-GCM=" + (aesEnabled ? "READY" : "OFF") + " | PBKDF2 + SHA-256");
+        System.out.println("  Demo users: admin/admin123 | hieu/hieu123 | cuong/cuong123 | hau/hau123");
         System.out.println("==========================================================");
         wsServer.start();
+        webServer.start();
         tcpServer.start();
         udpServer.start();
         multicastAnnouncer.start();
@@ -91,10 +103,12 @@ public class ServerMain {
         multicastAnnouncer.stop();
         udpServer.stop();
         tcpServer.stop();
+        webServer.stop();
         wsServer.stop();
     }
 
     public int getWsPort() { return wsServer.getLocalPort(); }
+    public int getWebPort() { return webServer.getLocalPort(); }
     public int getTcpPort() { return tcpServer.getLocalPort(); }
     public int getUdpPort() { return udpServer.getLocalPort(); }
     public DataStore getStore() { return store; }

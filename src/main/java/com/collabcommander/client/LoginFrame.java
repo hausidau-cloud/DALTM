@@ -25,8 +25,8 @@ public class LoginFrame extends JFrame {
     private final JTextField txtTcpPort = Theme.modernTextField(String.valueOf(Protocol.DEFAULT_TCP_PORT));
     private final JTextField txtUdpPort = Theme.modernTextField(String.valueOf(Protocol.DEFAULT_UDP_PORT));
 
-    private final JTextField txtUsername = Theme.modernTextField("alice");
-    private final JPasswordField txtPassword = Theme.modernPasswordField("alice123");
+    private final JTextField txtUsername = Theme.modernTextField("hieu");
+    private final JPasswordField txtPassword = Theme.modernPasswordField("hieu123");
     private final JTextField txtEmail = Theme.modernTextField("");
     private final JTextField txtFullName = Theme.modernTextField("");
 
@@ -66,7 +66,7 @@ public class LoginFrame extends JFrame {
         btnLogin.addActionListener(e -> doAuth());
         txtPassword.addActionListener(e -> doAuth());
         getRootPane().setDefaultButton(btnLogin);
-        highlightActiveDemoChip("alice");
+        highlightActiveDemoChip("hieu");
     }
 
     private JPanel buildBrandPanel() {
@@ -214,7 +214,7 @@ public class LoginFrame extends JFrame {
         feats.add(Box.createVerticalStrut(7));
         feats.add(featureRow(Theme.PURPLE, "UDP Cursor Presence & Multicast LAN"));
         feats.add(Box.createVerticalStrut(7));
-        feats.add(featureRow(Theme.ACCENT, "PBKDF2 Auth • RBAC • SQL Server 3NF"));
+        feats.add(featureRow(Theme.ACCENT, "PBKDF2 • AES-256-GCM / TLS • MySQL 3NF"));
         brand.add(feats, BorderLayout.SOUTH);
 
         return brand;
@@ -322,9 +322,9 @@ public class LoginFrame extends JFrame {
         JLabel demoLbl = fieldCaption("Tài khoản demo:");
         demoRow.add(demoLbl);
         demoRow.add(demoChip("admin", "admin123"));
-        demoRow.add(demoChip("alice", "alice123"));
-        demoRow.add(demoChip("bob", "bob123"));
-        demoRow.add(demoChip("viewer1", "viewer123"));
+        demoRow.add(demoChip("hieu", "hieu123"));
+        demoRow.add(demoChip("cuong", "cuong123"));
+        demoRow.add(demoChip("hau", "hau123"));
         form.add(demoRow);
 
         form.add(Box.createVerticalStrut(18));

@@ -1,31 +1,19 @@
-        package com.collabcommander.server;
+package com.collabcommander.server;
 
 import com.collabcommander.common.CoreUtils.JsonUtil;
 import com.collabcommander.common.CoreUtils.Models.*;
-import com.collabcommander.common.CoreUtils.Protocol.FileTransferHeader;
-import com.collabcommander.common.CoreUtils.Protocol.FileTransferResponse;
-import com.collabcommander.common.CoreUtils.Protocol.TcpCommand;
-import com.collabcommander.common.CoreUtils.Protocol;
 import com.collabcommander.common.CoreUtils.SecurityUtils;
-import com.collabcommander.common.OtEngine.OtTransformer;
-import com.collabcommander.common.OtEngine.TextDiff;
-import com.collabcommander.common.OtEngine.TextOp;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
-import java.nio.file.Files;
-import java.nio.file.Paths;
 import java.sql.*;
 import java.time.Instant;
 import java.util.*;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Optional;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Unified 3NF relational repository interface supporting both zero-config EmbeddedDataStore
- * and real MySQL / SQL Server JdbcDataStore.
+ * and real MySQL 8.0 JdbcDataStore.
  */
 public interface DataStore {
     void init();
@@ -168,9 +156,9 @@ public interface DataStore {
             permLevels.put(3, new PermissionLevel(3, "VIEWER", true, false, false, false));
 
             User admin = createUserInternal("admin", "admin@collab.local", SecurityUtils.hashPassword("admin123"), "Quản trị viên", 1);
-            User alice = createUserInternal("alice", "alice@collab.local", SecurityUtils.hashPassword("alice123"), "Nguyễn Thị Alice", 2);
-            User bob = createUserInternal("bob", "bob@collab.local", SecurityUtils.hashPassword("bob123"), "Trần Văn Bob", 2);
-            User viewer = createUserInternal("viewer1", "viewer1@collab.local", SecurityUtils.hashPassword("viewer123"), "Lê Minh Viewer", 2);
+            User hieu = createUserInternal("hieu", "hieu@collab.local", SecurityUtils.hashPassword("hieu123"), "Hiệu", 2);
+            User cuong = createUserInternal("cuong", "cuong@collab.local", SecurityUtils.hashPassword("cuong123"), "Cường", 2);
+            User hau = createUserInternal("hau", "hau@collab.local", SecurityUtils.hashPassword("hau123"), "Hậu", 2);
 
             Workspace ws = new Workspace(wsSeq.getAndIncrement(), "Shared Lab CMP180", admin.userId(), "ws_shared_cmp180", now());
             workspaces.put(ws.workspaceId(), ws);
@@ -265,9 +253,9 @@ public interface DataStore {
             // Seed RBAC permissions
             for (DocumentRecord d : List.of(folder, javaDoc, planDoc, wbDoc, noteDoc)) {
                 docPerms.put(permKey(d.docId(), admin.userId()), new DocumentPermission(d.docId(), admin.userId(), 1, admin.userId(), now()));
-                docPerms.put(permKey(d.docId(), alice.userId()), new DocumentPermission(d.docId(), alice.userId(), 2, admin.userId(), now()));
-                docPerms.put(permKey(d.docId(), bob.userId()), new DocumentPermission(d.docId(), bob.userId(), 2, admin.userId(), now()));
-                docPerms.put(permKey(d.docId(), viewer.userId()), new DocumentPermission(d.docId(), viewer.userId(), 3, admin.userId(), now()));
+                docPerms.put(permKey(d.docId(), hieu.userId()), new DocumentPermission(d.docId(), hieu.userId(), 2, admin.userId(), now()));
+                docPerms.put(permKey(d.docId(), cuong.userId()), new DocumentPermission(d.docId(), cuong.userId(), 2, admin.userId(), now()));
+                docPerms.put(permKey(d.docId(), hau.userId()), new DocumentPermission(d.docId(), hau.userId(), 3, admin.userId(), now()));
             }
 
             auditLogs.add(new AuditLog(auditSeq.getAndIncrement(), admin.userId(), null, "SYSTEM_INIT",
@@ -857,7 +845,10 @@ public interface DataStore {
         }
 
         private Connection getConnection() throws SQLException {
-            return DriverManager.getConnection(url, user, password);
+            if (user == null || user.isBlank()) {
+                return DriverManager.getConnection(url);
+            }
+            return DriverManager.getConnection(url, user, password == null ? "" : password);
         }
 
         @Override
@@ -868,8 +859,11 @@ public interface DataStore {
                 try (Connection conn = getConnection()) {
                     if (conn.isClosed()) throw new SQLException("Connection is closed");
                 }
+                for (Workspace ws : listWorkspaces()) {
+                    Files.createDirectories(Paths.get(storageRoot).resolve(ws.storageFolder()));
+                }
             } catch (Exception e) {
-                throw new IllegalStateException("Cannot connect JDBC DataStore (" + url + "): " + e.getMessage(), e);
+                throw new IllegalStateException("Cannot connect JDBC MySQL DataStore (" + url + "): " + e.getMessage(), e);
             }
         }
 
@@ -1157,7 +1151,7 @@ public interface DataStore {
 
         @Override
         public DocumentRecord updateDocument(DocumentRecord d) {
-            String sql = "UPDATE documents SET doc_name=?, file_size=?, checksum_sha256=?, current_revision=?, storage_path=?, is_deleted=? WHERE doc_id=?";
+            String sql = "UPDATE documents SET doc_name=?, file_size=?, checksum_sha256=?, current_revision=?, storage_path=?, is_deleted=?, updated_at=CURRENT_TIMESTAMP WHERE doc_id=?";
             try (Connection c = getConnection(); PreparedStatement ps = c.prepareStatement(sql)) {
                 ps.setString(1, d.docName());
                 ps.setLong(2, d.fileSize());
@@ -1268,7 +1262,7 @@ public interface DataStore {
         @Override
         public void upsertPermission(long docId, long userId, int permLevelId, long grantedBy) {
             if (findPermission(docId, userId).isPresent()) {
-                String upd = "UPDATE document_permissions SET perm_level_id=?, granted_by=? WHERE doc_id=? AND user_id=?";
+                String upd = "UPDATE document_permissions SET perm_level_id=?, granted_by=?, granted_at=CURRENT_TIMESTAMP WHERE doc_id=? AND user_id=?";
                 try (Connection c = getConnection(); PreparedStatement ps = c.prepareStatement(upd)) {
                     ps.setInt(1, permLevelId);
                     ps.setLong(2, grantedBy);
@@ -1330,20 +1324,29 @@ public interface DataStore {
         @Override
         public DocumentVersion createVersion(long docId, long revisionNumber, String snapshotContent,
                                              String checksumSha256, String commitMessage, long createdBy) {
-            int nextNum = listVersions(docId).size() + 1;
+            String nextSql = "SELECT COALESCE(MAX(version_number), 0) + 1 FROM document_versions WHERE doc_id = ?";
             String sql = "INSERT INTO document_versions (doc_id, version_number, revision_number, snapshot_content, checksum_sha256, commit_message, created_by) VALUES (?, ?, ?, ?, ?, ?, ?)";
-            try (Connection c = getConnection(); PreparedStatement ps = c.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
-                ps.setLong(1, docId);
-                ps.setInt(2, nextNum);
-                ps.setLong(3, revisionNumber);
-                ps.setString(4, snapshotContent);
-                ps.setString(5, checksumSha256);
-                ps.setString(6, commitMessage);
-                ps.setLong(7, createdBy);
-                ps.executeUpdate();
-                try (ResultSet keys = ps.getGeneratedKeys()) {
-                    keys.next();
-                    return findVersionById(keys.getLong(1)).orElseThrow();
+            try (Connection c = getConnection()) {
+                int nextNum = 1;
+                try (PreparedStatement nps = c.prepareStatement(nextSql)) {
+                    nps.setLong(1, docId);
+                    try (ResultSet nrs = nps.executeQuery()) {
+                        if (nrs.next()) nextNum = nrs.getInt(1);
+                    }
+                }
+                try (PreparedStatement ps = c.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
+                    ps.setLong(1, docId);
+                    ps.setInt(2, nextNum);
+                    ps.setLong(3, revisionNumber);
+                    ps.setString(4, snapshotContent);
+                    ps.setString(5, checksumSha256);
+                    ps.setString(6, commitMessage);
+                    ps.setLong(7, createdBy);
+                    ps.executeUpdate();
+                    try (ResultSet keys = ps.getGeneratedKeys()) {
+                        if (!keys.next()) throw new SQLException("No generated key returned for document_versions");
+                        return findVersionById(keys.getLong(1)).orElseThrow();
+                    }
                 }
             } catch (SQLException e) {
                 throw new RuntimeException(e);
@@ -1423,7 +1426,7 @@ public interface DataStore {
                 ps.setString(1, el.elementUuid());
                 try (ResultSet rs = ps.executeQuery()) {
                     if (rs.next()) {
-                        String upd = "UPDATE whiteboard_elements SET geometry_json=?, stroke_color=?, stroke_width=?, is_deleted=? WHERE element_uuid=?";
+                        String upd = "UPDATE whiteboard_elements SET geometry_json=?, stroke_color=?, stroke_width=?, is_deleted=?, updated_at=CURRENT_TIMESTAMP WHERE element_uuid=?";
                         try (PreparedStatement u = c.prepareStatement(upd)) {
                             u.setString(1, el.geometryJson());
                             u.setString(2, el.strokeColor());
@@ -1454,7 +1457,7 @@ public interface DataStore {
 
         @Override
         public void clearWhiteboardElements(long docId) {
-            String sql = "UPDATE whiteboard_elements SET is_deleted=1 WHERE doc_id=?";
+            String sql = "UPDATE whiteboard_elements SET is_deleted=1, updated_at=CURRENT_TIMESTAMP WHERE doc_id=?";
             try (Connection c = getConnection(); PreparedStatement ps = c.prepareStatement(sql)) {
                 ps.setLong(1, docId);
                 ps.executeUpdate();

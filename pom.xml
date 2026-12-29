@@ -10,7 +10,7 @@
     <packaging>jar</packaging>
 
     <name>CollabCommander</name>
-    <description>Total Commander Dual-Pane File Manager + Realtime Collaborative Editor &amp; Whiteboard (WebSocket, OT, Pub/Sub, TCP/UDP/Multicast, 3NF SQL Server)</description>
+    <description>Total Commander Dual-Pane File Manager + Realtime Collaborative Editor &amp; Whiteboard (WebSocket, OT, Pub/Sub, Chat, AES-256-GCM/TLS, MySQL 3NF)</description>
 
     <properties>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
@@ -19,18 +19,12 @@
         <exec.mainClass>com.collabcommander.server.ServerMain</exec.mainClass>
     </properties>
 
-    <!--
-        Dự án chạy hoàn toàn bằng Java SE 22 chuẩn (ZERO dependency bắt buộc).
-        Bỏ comment dependency dưới đây nếu chuyển db.mode=jdbc để kết nối trực tiếp Microsoft SQL Server.
-    -->
     <dependencies>
-        <!--
         <dependency>
-            <groupId>com.microsoft.sqlserver</groupId>
-            <artifactId>mssql-jdbc</artifactId>
-            <version>12.6.1.jre11</version>
+            <groupId>com.mysql</groupId>
+            <artifactId>mysql-connector-j</artifactId>
+            <version>8.4.0</version>
         </dependency>
-        -->
     </dependencies>
 
     <build>
@@ -43,6 +37,20 @@
                     <source>22</source>
                     <target>22</target>
                     <encoding>UTF-8</encoding>
+                </configuration>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-jar-plugin</artifactId>
+                <version>3.4.2</version>
+                <configuration>
+                    <archive>
+                        <manifest>
+                            <addClasspath>true</addClasspath>
+                            <classpathPrefix>lib/</classpathPrefix>
+                            <mainClass>com.collabcommander.server.ServerMain</mainClass>
+                        </manifest>
+                    </archive>
                 </configuration>
             </plugin>
         </plugins>

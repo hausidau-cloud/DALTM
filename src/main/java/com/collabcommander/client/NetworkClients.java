@@ -1,30 +1,23 @@
 package com.collabcommander.client;
 
 import com.collabcommander.common.CoreUtils.JsonUtil;
-import com.collabcommander.common.CoreUtils.Models.*;
+import com.collabcommander.common.CoreUtils.Protocol;
 import com.collabcommander.common.CoreUtils.Protocol.FileTransferHeader;
 import com.collabcommander.common.CoreUtils.Protocol.FileTransferResponse;
 import com.collabcommander.common.CoreUtils.Protocol.TcpCommand;
-import com.collabcommander.common.CoreUtils.Protocol;
 import com.collabcommander.common.CoreUtils.SecurityUtils;
-import com.collabcommander.common.OtEngine.OtTransformer;
-import com.collabcommander.common.OtEngine.TextDiff;
-import com.collabcommander.common.OtEngine.TextOp;
 import java.io.*;
-import java.io.IOException;
 import java.net.*;
-import java.net.InetSocketAddress;
-import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.security.SecureRandom;
 import java.util.*;
-import java.util.Map;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.LongConsumer;
+import javax.net.ssl.SSLContext;
 
 /** Tầng mạng Client: WsClient (RFC 6455), TcpFileClient (64KB + SHA-256), UdpPresenceClient, LanDiscoveryClient. */
 public final class NetworkClients {
@@ -38,6 +31,7 @@ public final class NetworkClients {
     public static class WsClient {
         private final String host;
         private final int port;
+        private final SSLContext sslContext;
         private Socket socket;
         private BufferedInputStream in;
         private BufferedOutputStream out;
@@ -50,8 +44,13 @@ public final class NetworkClients {
         private Thread readerThread;
 
         public WsClient(String host, int port) {
+            this(host, port, null);
+        }
+
+        public WsClient(String host, int port, SSLContext sslContext) {
             this.host = host;
             this.port = port;
+            this.sslContext = sslContext;
         }
 
         public String getHost() { return host; }
@@ -71,7 +70,9 @@ public final class NetworkClients {
         }
 
         public void connect() throws IOException {
-            socket = new Socket();
+            socket = sslContext != null
+                    ? sslContext.getSocketFactory().createSocket()
+                    : new Socket();
             socket.setTcpNoDelay(true);
             socket.connect(new InetSocketAddress(host, port), 5000);
             in = new BufferedInputStream(socket.getInputStream());
@@ -215,10 +216,16 @@ public final class NetworkClients {
     public static class TcpFileClient {
         private final String host;
         private final int port;
+        private final SSLContext sslContext;
 
         public TcpFileClient(String host, int port) {
+            this(host, port, null);
+        }
+
+        public TcpFileClient(String host, int port, SSLContext sslContext) {
             this.host = host;
             this.port = port;
+            this.sslContext = sslContext;
         }
 
         public FileTransferResponse upload(String token, long workspaceId, Long parentDocId,
@@ -301,7 +308,9 @@ public final class NetworkClients {
         }
 
         private Socket openSocket() throws IOException {
-            Socket s = new Socket();
+            Socket s = sslContext != null
+                    ? sslContext.getSocketFactory().createSocket()
+                    : new Socket();
             s.setSoTimeout(30_000);
             s.setTcpNoDelay(true);
             s.connect(new InetSocketAddress(host, port), 5000);

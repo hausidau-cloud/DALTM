@@ -2,35 +2,25 @@ package com.collabcommander.server;
 
 import com.collabcommander.common.CoreUtils.JsonUtil;
 import com.collabcommander.common.CoreUtils.Models.*;
+import com.collabcommander.common.CoreUtils.Protocol;
 import com.collabcommander.common.CoreUtils.Protocol.FileTransferHeader;
 import com.collabcommander.common.CoreUtils.Protocol.FileTransferResponse;
-import com.collabcommander.common.CoreUtils.Protocol.TcpCommand;
-import com.collabcommander.common.CoreUtils.Protocol;
 import com.collabcommander.common.CoreUtils.SecurityUtils;
-import com.collabcommander.common.OtEngine.OtTransformer;
-import com.collabcommander.common.OtEngine.TextDiff;
 import com.collabcommander.common.OtEngine.TextOp;
-import com.collabcommander.server.DataStore.EmbeddedDataStore;
-import com.collabcommander.server.DataStore.JdbcDataStore;
-import com.collabcommander.server.DataStore;
-import com.collabcommander.server.NetworkServers.*;
 import com.collabcommander.server.Services.*;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+import com.sun.net.httpserver.HttpsConfigurator;
+import com.sun.net.httpserver.HttpsServer;
 import java.io.*;
-import java.io.IOException;
-import java.io.OutputStream;
 import java.net.*;
-import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
+import java.time.LocalTime;
+import java.time.format.DateTimeFormatter;
 import java.util.*;
-import java.util.Collections;
-import java.util.Map;
-import java.util.Optional;
-import java.util.Set;
 import java.util.concurrent.*;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import javax.net.ssl.SSLContext;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /** 4 dịch vụ mạng Server: WebSocket (8080), TCP File (9090), UDP Presence (9876), Multicast Discovery (239.255.10.10:9888). */
@@ -116,14 +106,82 @@ public final class NetworkServers {
         private final VersionService versionService;
         private final DocumentSessionManager docManager;
         private final PubSubBroker broker;
+        private final SSLContext sslContext;
 
         private final ExecutorService pool = Executors.newCachedThreadPool();
+        private final ConcurrentHashMap<Long, List<Map<String, Object>>> chatHistory = new ConcurrentHashMap<>();
+        private final ConcurrentHashMap<String, Long> lastEditNotifyMs = new ConcurrentHashMap<>();
+        private final ConcurrentHashMap<Long, Set<String>> onlineSessionsByUser = new ConcurrentHashMap<>();
+        private final ConcurrentHashMap<Long, Long> sessionStartById = new ConcurrentHashMap<>();
+        private final ConcurrentHashMap<Long, Long> userLoginStartMs = new ConcurrentHashMap<>();
+        private final ConcurrentHashMap<Long, Long> totalActiveMsByUser = new ConcurrentHashMap<>();
+        private final ConcurrentHashMap<Long, String> lastIpByUser = new ConcurrentHashMap<>();
         private volatile ServerSocket serverSocket;
         private volatile boolean running;
+
+        private void markUserOnline(User u, String sessionId, String ip) {
+            if (u == null) return;
+            long now = System.currentTimeMillis();
+            lastIpByUser.put(u.userId(), ip);
+            Set<String> set = onlineSessionsByUser.computeIfAbsent(u.userId(), k -> ConcurrentHashMap.newKeySet());
+            boolean wasOffline = set.isEmpty();
+            set.add(sessionId);
+            if (wasOffline) userLoginStartMs.put(u.userId(), now);
+            sessionStartById.put(u.userId(), userLoginStartMs.getOrDefault(u.userId(), now));
+            broker.publishAll("admin:alerts", JsonUtil.stringify(JsonUtil.obj("type", "MEMBER_STATUS")));
+        }
+
+        private void markUserOffline(User u, String sessionId) {
+            if (u == null) return;
+            Set<String> set = onlineSessionsByUser.get(u.userId());
+            if (set == null) return;
+            set.remove(sessionId);
+            if (set.isEmpty()) {
+                Long start = userLoginStartMs.remove(u.userId());
+                if (start != null) {
+                    long delta = Math.max(0, System.currentTimeMillis() - start);
+                    totalActiveMsByUser.merge(u.userId(), delta, Long::sum);
+                }
+                broker.publishAll("admin:alerts", JsonUtil.stringify(JsonUtil.obj("type", "MEMBER_STATUS")));
+            }
+        }
+
+        private List<Map<String, Object>> getOrLoadChatHistory(long docId) {
+            return chatHistory.computeIfAbsent(docId, id -> {
+                List<Map<String, Object>> list = Collections.synchronizedList(new ArrayList<>());
+                List<AuditLog> recent = store.listRecentAuditLogs(400);
+                // recent is newest-first; iterate backwards for chronological order
+                for (int i = recent.size() - 1; i >= 0; i--) {
+                    AuditLog a = recent.get(i);
+                    if (Objects.equals(a.docId(), id) && "CHAT_MSG".equals(a.actionCode())) {
+                        String uname = a.userId() == null ? "system"
+                                : store.findUserById(a.userId()).map(User::username).orElse("?");
+                        String t = a.createdAt() != null && a.createdAt().length() >= 16
+                                ? a.createdAt().substring(11, 16) : "";
+                        list.add(JsonUtil.obj(
+                                "type", Protocol.MSG_CHAT_MSG,
+                                "topic", "doc:" + id,
+                                "docId", id,
+                                "username", uname,
+                                "color", Protocol.userColor(uname),
+                                "text", a.detailMessage(),
+                                "time", t
+                        ));
+                    }
+                }
+                return list;
+            });
+        }
 
         public Rfc6455WebSocketServer(int port, DataStore store, AuthService authService, RbacService rbacService,
                                       WorkspaceService workspaceService, VersionService versionService,
                                       DocumentSessionManager docManager, PubSubBroker broker) {
+            this(port, store, authService, rbacService, workspaceService, versionService, docManager, broker, null);
+        }
+
+        public Rfc6455WebSocketServer(int port, DataStore store, AuthService authService, RbacService rbacService,
+                                      WorkspaceService workspaceService, VersionService versionService,
+                                      DocumentSessionManager docManager, PubSubBroker broker, SSLContext sslContext) {
             this.port = port;
             this.store = store;
             this.authService = authService;
@@ -132,10 +190,13 @@ public final class NetworkServers {
             this.versionService = versionService;
             this.docManager = docManager;
             this.broker = broker;
+            this.sslContext = sslContext;
         }
 
         public void start() throws IOException {
-            serverSocket = new ServerSocket();
+            serverSocket = sslContext != null
+                    ? sslContext.getServerSocketFactory().createServerSocket()
+                    : new ServerSocket();
             serverSocket.setReuseAddress(true);
             serverSocket.bind(new InetSocketAddress(port));
             running = true;
@@ -150,7 +211,8 @@ public final class NetworkServers {
                     }
                 }
             });
-            System.out.println("[WS] RFC 6455 WebSocket Server listening on ws://0.0.0.0:" + getLocalPort());
+            String scheme = sslContext != null ? "wss" : "ws";
+            System.out.println("[WS] RFC 6455 WebSocket Server listening on " + scheme + "://0.0.0.0:" + getLocalPort());
         }
 
         public int getLocalPort() {
@@ -205,6 +267,9 @@ public final class NetworkServers {
                             )));
                         }
                     }
+                    if (session.getUser() != null) {
+                        markUserOffline(session.getUser(), session.getSessionId());
+                    }
                     session.close();
                 }
             }
@@ -258,6 +323,7 @@ public final class NetworkServers {
                     case Protocol.MSG_AUTH_LOGIN -> handleLogin(session, msg, reqId);
                     case Protocol.MSG_AUTH_REGISTER -> handleRegister(session, msg, reqId);
                     case Protocol.MSG_AUTH_LOGOUT -> {
+                        if (session.getUser() != null) markUserOffline(session.getUser(), session.getSessionId());
                         authService.logout(session.getToken(), session.getClientIp());
                         broker.unsubscribeAll(session);
                         session.setUser(null);
@@ -284,6 +350,10 @@ public final class NetworkServers {
             session.setUser(res.user());
             session.setToken(res.token());
             broker.subscribe("system", session);
+            markUserOnline(res.user(), session.getSessionId(), session.getClientIp());
+            if ("ADMIN".equalsIgnoreCase(res.roleCode())) {
+                broker.subscribe("admin:alerts", session);
+            }
             sendOk(session, Protocol.MSG_AUTH_OK, reqId, JsonUtil.obj(
                     "token", res.token(),
                     "user", res.user().toPublicMap(res.roleCode()),
@@ -300,6 +370,10 @@ public final class NetworkServers {
             session.setUser(res.user());
             session.setToken(res.token());
             broker.subscribe("system", session);
+            markUserOnline(res.user(), session.getSessionId(), session.getClientIp());
+            if ("ADMIN".equalsIgnoreCase(res.roleCode())) {
+                broker.subscribe("admin:alerts", session);
+            }
             sendOk(session, Protocol.MSG_AUTH_OK, reqId, JsonUtil.obj(
                     "token", res.token(),
                     "user", res.user().toPublicMap(res.roleCode()),
@@ -373,10 +447,16 @@ public final class NetworkServers {
                         DocumentSessionManager.DocSnapshot snap = docManager.openDocument(docId);
                         DocumentRecord doc = store.findDocumentById(docId).orElseThrow();
                         String perm = rbacService.effectivePermCode(user, docId);
+                        boolean readOnlyPreview = false;
+                        List<Map<String, Object>> historySnap;
+                        List<Map<String, Object>> hList = getOrLoadChatHistory(docId);
+                        synchronized (hList) { historySnap = new ArrayList<>(hList); }
                         sendOk(session, Protocol.MSG_DOC_STATE, reqId, JsonUtil.obj(
                                 "topic", topic, "docId", docId, "docName", doc.docName(),
                                 "docType", doc.docType().name(), "content", snap.content(),
                                 "revision", snap.revision(), "permission", perm,
+                                "readOnlyPreview", readOnlyPreview,
+                                "chatHistory", historySnap,
                                 "users", broker.getActiveUsernames(topic)
                         ));
                         broadcastPresence(topic);
@@ -435,6 +515,25 @@ public final class NetworkServers {
                                 "ops", res.transformedOps().stream().map(TextOp::toMap).toList()
                         ));
                         broker.publish("doc:" + docId, bcast, session);
+
+                        // Throttled edit notification (max 1 per 12s per user+doc) so collaborators see who edited
+                        long nowMs = System.currentTimeMillis();
+                        String editKey = docId + ":" + user.userId();
+                        Long prevMs = lastEditNotifyMs.get(editKey);
+                        if (prevMs == null || nowMs - prevMs >= 12_000) {
+                            lastEditNotifyMs.put(editKey, nowMs);
+                            String docName = store.findDocumentById(docId).map(DocumentRecord::docName).orElse("#" + docId);
+                            String time = LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm"));
+                            broker.publish("system", JsonUtil.stringify(JsonUtil.obj(
+                                    "type", "NOTIFY",
+                                    "action", "EDIT",
+                                    "actor", user.username(),
+                                    "docId", docId,
+                                    "name", docName,
+                                    "time", time,
+                                    "message", user.username() + " vừa chỉnh sửa trong \"" + docName + "\""
+                            )), session);
+                        }
                     }
                 }
                 case Protocol.MSG_VER_SAVE -> {
@@ -448,9 +547,23 @@ public final class NetworkServers {
                     sendOk(session, Protocol.MSG_VER_SAVE, reqId, JsonUtil.obj(
                             "version", v.toSummaryMap(user.username())
                     ));
-                    notifyDirChanged(store.findDocumentById(docId).map(DocumentRecord::workspaceId).orElse(1L),
-                            store.findDocumentById(docId).map(DocumentRecord::parentDocId).orElse(null),
+                    DocumentRecord savedDoc = store.findDocumentById(docId).orElse(null);
+                    String savedName = savedDoc != null ? savedDoc.docName() : ("#" + docId);
+                    notifyDirChanged(savedDoc != null ? savedDoc.workspaceId() : 1L,
+                            savedDoc != null ? savedDoc.parentDocId() : null,
                             "VERSION", "v" + v.versionNumber(), user.username());
+                    String saveTime = LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm"));
+                    String notePart = (commitMsg != null && !commitMsg.isBlank()) ? (" — Ghi chú: \"" + commitMsg.trim() + "\"") : "";
+                    broker.publish("system", JsonUtil.stringify(JsonUtil.obj(
+                            "type", "NOTIFY",
+                            "action", "VER_SAVE",
+                            "actor", user.username(),
+                            "docId", docId,
+                            "name", savedName,
+                            "note", commitMsg == null ? "" : commitMsg.trim(),
+                            "time", saveTime,
+                            "message", user.username() + " đã lưu v" + v.versionNumber() + " của \"" + savedName + "\"" + notePart
+                    )), session);
                 }
                 case Protocol.MSG_VER_LIST -> {
                     long docId = JsonUtil.getLong(msg, "docId", 0);
@@ -499,6 +612,15 @@ public final class NetworkServers {
                             "rolledBackBy", user.username(),
                             "users", broker.getActiveUsernames("doc:" + docId)
                     )));
+                    broker.publish("system", JsonUtil.stringify(JsonUtil.obj(
+                            "type", "NOTIFY",
+                            "action", "VER_ROLLBACK",
+                            "actor", user.username(),
+                            "docId", docId,
+                            "name", doc.docName(),
+                            "time", LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm")),
+                            "message", user.username() + " đã khôi phục \"" + doc.docName() + "\" về rev " + snap.revision()
+                    )), session);
                 }
                 case Protocol.MSG_WB_OP -> {
                     long docId = JsonUtil.getLong(msg, "docId", 0);
@@ -533,8 +655,8 @@ public final class NetworkServers {
                 }
                 case Protocol.MSG_PERM_LIST -> {
                     long docId = JsonUtil.getLong(msg, "docId", 0);
-                    if (!rbacService.canRead(user, docId)) {
-                        sendError(session, reqId, "Không có quyền xem phân quyền.");
+                    if (!rbacService.isSystemAdmin(user)) {
+                        sendError(session, reqId, "Chỉ tài khoản ADMIN mới được xem và chỉnh phân quyền.");
                         return;
                     }
                     List<Map<String, Object>> perms = new ArrayList<>();
@@ -561,6 +683,8 @@ public final class NetworkServers {
                     String permCode = JsonUtil.getString(msg, "permCode", "VIEWER");
                     rbacService.setPermission(user, docId, targetUserId, permCode, session.getClientIp());
                     sendOk(session, Protocol.MSG_PERM_SET, reqId, JsonUtil.obj("ok", true, "docId", docId, "userId", targetUserId, "permCode", permCode));
+                    store.findDocumentById(docId).ifPresent(d ->
+                            notifyDirChanged(d.workspaceId(), d.parentDocId(), "PERM_SET", d.docName(), user.username()));
                     broker.publishAll("system", JsonUtil.stringify(JsonUtil.obj(
                             "type", Protocol.MSG_SYSTEM_NOTICE,
                             "message", user.username() + " đã cập nhật quyền tài liệu #" + docId + " → " + permCode
@@ -578,6 +702,149 @@ public final class NetworkServers {
                     )).toList();
                     sendOk(session, Protocol.MSG_AUDIT_LIST, reqId, JsonUtil.obj("logs", logs));
                 }
+                case Protocol.MSG_CURSOR_MOVE -> {
+                    long docId = JsonUtil.getLong(msg, "docId", 0);
+                    int caret = JsonUtil.getInt(msg, "caret", 0);
+                    int line = JsonUtil.getInt(msg, "line", 1);
+                    int col = JsonUtil.getInt(msg, "col", 1);
+                    if (docId > 0) {
+                        broker.publish("doc:" + docId, JsonUtil.stringify(JsonUtil.obj(
+                                "type", Protocol.MSG_CURSOR_MOVE,
+                                "docId", docId,
+                                "username", user.username(),
+                                "color", Protocol.userColor(user.username()),
+                                "caret", caret,
+                                "line", line,
+                                "col", col
+                        )), session);
+                    }
+                }
+                case Protocol.MSG_CHAT_SEND -> {
+                    long docId = JsonUtil.getLong(msg, "docId", 0);
+                    String text = JsonUtil.getString(msg, "text", "").trim();
+                    if (text.isEmpty() || text.length() > 500) return;
+                    String topic = docId > 0 ? ("doc:" + docId) : "system";
+                    String time = LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm"));
+                    Map<String, Object> chatObj = JsonUtil.obj(
+                            "type", Protocol.MSG_CHAT_MSG,
+                            "topic", topic,
+                            "docId", docId,
+                            "username", user.username(),
+                            "color", Protocol.userColor(user.username()),
+                            "text", text,
+                            "time", time
+                    );
+                    if (docId > 0) {
+                        List<Map<String, Object>> hList = getOrLoadChatHistory(docId);
+                        synchronized (hList) {
+                            hList.add(chatObj);
+                            if (hList.size() > 100) hList.remove(0);
+                        }
+                        store.appendAuditLog(user.userId(), docId, "CHAT_MSG", session.getClientIp(), text);
+                    }
+                    broker.publishAll(topic, JsonUtil.stringify(chatObj));
+                    sendOk(session, Protocol.MSG_CHAT_SEND, reqId, JsonUtil.obj("ok", true));
+                }
+                case "CHAT_HISTORY" -> {
+                    long docId = JsonUtil.getLong(msg, "docId", 0);
+                    if (docId > 0 && !rbacService.canRead(user, docId)) {
+                        sendError(session, reqId, "Không có quyền xem lịch sử chat tài liệu này.");
+                        return;
+                    }
+                    List<Map<String, Object>> historySnap;
+                    List<Map<String, Object>> hList = getOrLoadChatHistory(docId);
+                    synchronized (hList) { historySnap = new ArrayList<>(hList); }
+                    sendOk(session, "CHAT_HISTORY", reqId, JsonUtil.obj("docId", docId, "messages", historySnap));
+                }
+                case "ADMIN_CREATE_USER" -> {
+                    if (!rbacService.isSystemAdmin(user)) {
+                        sendError(session, reqId, "Chỉ tài khoản ADMIN mới được thêm thành viên.");
+                        return;
+                    }
+                    String uname = JsonUtil.getString(msg, "username", "").trim();
+                    String pass = JsonUtil.getString(msg, "password", "");
+                    String fullName = JsonUtil.getString(msg, "fullName", "").trim();
+                    String email = JsonUtil.getString(msg, "email", "").trim();
+                    String roleCode = JsonUtil.getString(msg, "roleCode", "MEMBER").toUpperCase(Locale.ROOT);
+                    String defaultPerm = JsonUtil.getString(msg, "defaultPerm", "VIEWER").toUpperCase(Locale.ROOT);
+                    if (uname.length() < 3) {
+                        sendError(session, reqId, "Tên đăng nhập phải có ít nhất 3 ký tự.");
+                        return;
+                    }
+                    if (pass.length() < 6) {
+                        sendError(session, reqId, "Mật khẩu phải có ít nhất 6 ký tự.");
+                        return;
+                    }
+                    if (email.isEmpty()) email = uname + "@collab.local";
+                    if (fullName.isEmpty()) fullName = uname;
+                    Role role = store.findRoleByCode("ADMIN".equals(roleCode) ? "ADMIN" : "MEMBER").orElseThrow();
+                    String hash = SecurityUtils.hashPassword(pass);
+                    User created = store.createUser(uname, email, hash, fullName, role.roleId());
+                    String safePerm = "EDITOR".equals(defaultPerm) ? "EDITOR" : "VIEWER";
+                    PermissionLevel pl = store.findPermissionLevelByCode(safePerm).orElseThrow();
+                    for (Workspace ws : store.listWorkspaces()) {
+                        for (DocumentRecord d : store.listAllActiveDocuments(ws.workspaceId())) {
+                            store.upsertPermission(d.docId(), created.userId(), pl.permLevelId(), user.userId());
+                        }
+                    }
+                    store.appendAuditLog(user.userId(), null, "ADMIN_CREATE_USER", session.getClientIp(),
+                            "Cấp tài khoản mới: " + uname + " (" + role.roleCode() + ", mặc định " + safePerm + ")");
+                    sendOk(session, "ADMIN_CREATE_USER", reqId, JsonUtil.obj(
+                            "user", created.toPublicMap(role.roleCode())
+                    ));
+                    broker.publishAll("admin:alerts", JsonUtil.stringify(JsonUtil.obj("type", "MEMBER_STATUS")));
+                }
+                case "MEMBER_STATS" -> {
+                    if (!rbacService.isSystemAdmin(user)) {
+                        sendError(session, reqId, "Chỉ ADMIN mới xem được thời gian hoạt động thành viên.");
+                        return;
+                    }
+                    long now = System.currentTimeMillis();
+                    List<Map<String, Object>> members = new ArrayList<>();
+                    for (User u : store.listAllUsers()) {
+                        Set<String> sset = onlineSessionsByUser.get(u.userId());
+                        boolean online = sset != null && !sset.isEmpty();
+                        long totalMs = totalActiveMsByUser.getOrDefault(u.userId(), 0L);
+                        if (online) {
+                            Long st = userLoginStartMs.get(u.userId());
+                            if (st != null) totalMs += Math.max(0, now - st);
+                        }
+                        String roleCode = store.findRoleById(u.roleId()).map(Role::roleCode).orElse("MEMBER");
+                        members.add(JsonUtil.obj(
+                                "userId", u.userId(),
+                                "username", u.username(),
+                                "fullName", u.fullName(),
+                                "roleCode", roleCode,
+                                "color", Protocol.userColor(u.username()),
+                                "online", online,
+                                "activeSeconds", totalMs / 1000L,
+                                "lastIp", lastIpByUser.getOrDefault(u.userId(), "-")
+                        ));
+                    }
+                    sendOk(session, "MEMBER_STATS", reqId, JsonUtil.obj("members", members));
+                }
+                case "ALERTS_LIST", "ADMIN_ALERTS_LIST" -> {
+                    List<Map<String, Object>> alerts = new ArrayList<>();
+                    for (AuditLog a : store.listRecentAuditLogs(100)) {
+                        String ac = a.actionCode();
+                        if ("DOC_CREATE".equals(ac) || "TCP_UPLOAD".equals(ac) || "WEB_UPLOAD".equals(ac)
+                                || "VER_SAVE".equals(ac) || "VER_ROLLBACK".equals(ac) || "PERM_SET".equals(ac)) {
+                            String actor = a.userId() == null ? "system"
+                                    : store.findUserById(a.userId()).map(User::username).orElse("?");
+                            String t = a.createdAt() != null && a.createdAt().length() >= 16
+                                    ? a.createdAt().substring(0, 10) + " " + a.createdAt().substring(11, 16) : "";
+                            alerts.add(JsonUtil.obj(
+                                    "action", ac,
+                                    "actor", actor,
+                                    "docId", a.docId(),
+                                    "message", actor + ": " + a.detailMessage(),
+                                    "time", t
+                            ));
+                            if (alerts.size() >= 30) break;
+                        }
+                    }
+                    sendOk(session, "ALERTS_LIST", reqId, JsonUtil.obj("alerts", alerts));
+                }
                 default -> sendError(session, reqId, "Loại bản tin không được hỗ trợ: " + type);
             }
         }
@@ -592,6 +859,18 @@ public final class NetworkServers {
                     "name", name,
                     "actor", actor
             )));
+            if ("CREATE".equals(action) || "UPLOAD".equals(action)) {
+                String time = LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm"));
+                String verb = "UPLOAD".equals(action) ? "vừa tải lên file" : "vừa tạo mới";
+                broker.publishAll("system", JsonUtil.stringify(JsonUtil.obj(
+                        "type", "NOTIFY",
+                        "action", action,
+                        "actor", actor,
+                        "name", name,
+                        "time", time,
+                        "message", actor + " " + verb + " \"" + name + "\""
+                )));
+            }
         }
 
         private void broadcastPresence(String topic) {
@@ -634,6 +913,7 @@ public final class NetworkServers {
         private final WorkspaceService workspaceService;
         private final DocumentSessionManager docManager;
         private final Rfc6455WebSocketServer wsServer;
+        private final SSLContext sslContext;
 
         private final ExecutorService pool = Executors.newCachedThreadPool();
         private volatile ServerSocket serverSocket;
@@ -642,6 +922,12 @@ public final class NetworkServers {
         public FileTransferServer(int port, DataStore store, AuthService authService, RbacService rbacService,
                                   WorkspaceService workspaceService, DocumentSessionManager docManager,
                                   Rfc6455WebSocketServer wsServer) {
+            this(port, store, authService, rbacService, workspaceService, docManager, wsServer, null);
+        }
+
+        public FileTransferServer(int port, DataStore store, AuthService authService, RbacService rbacService,
+                                  WorkspaceService workspaceService, DocumentSessionManager docManager,
+                                  Rfc6455WebSocketServer wsServer, SSLContext sslContext) {
             this.port = port;
             this.store = store;
             this.authService = authService;
@@ -649,10 +935,13 @@ public final class NetworkServers {
             this.workspaceService = workspaceService;
             this.docManager = docManager;
             this.wsServer = wsServer;
+            this.sslContext = sslContext;
         }
 
         public void start() throws IOException {
-            serverSocket = new ServerSocket();
+            serverSocket = sslContext != null
+                    ? sslContext.getServerSocketFactory().createServerSocket()
+                    : new ServerSocket();
             serverSocket.setReuseAddress(true);
             serverSocket.bind(new InetSocketAddress(port));
             running = true;
@@ -669,7 +958,8 @@ public final class NetworkServers {
                     }
                 }
             });
-            System.out.println("[TCP] Concurrent File Transfer Server listening on port " + getLocalPort());
+            System.out.println("[TCP] Concurrent File Transfer Server listening on port " + getLocalPort()
+                    + (sslContext != null ? " (TLS/SSLSocket)" : ""));
         }
 
         public int getLocalPort() {
@@ -769,8 +1059,8 @@ public final class NetworkServers {
             } else {
                 doc = store.createDocument(h.workspaceId(), h.parentDocId(), safeName, docType,
                         WorkspaceService.detectMimeType(docType, safeName), relPath, size, actualSha, user.userId());
-                PermissionLevel ownerLvl = store.findPermissionLevelByCode("OWNER").orElseThrow();
-                store.upsertPermission(doc.docId(), user.userId(), ownerLvl.permLevelId(), user.userId());
+                PermissionLevel initLvl = store.findPermissionLevelByCode(rbacService.isSystemAdmin(user) ? "OWNER" : "EDITOR").orElseThrow();
+                store.upsertPermission(doc.docId(), user.userId(), initLvl.permLevelId(), user.userId());
                 PermissionLevel editorLvl = store.findPermissionLevelByCode("EDITOR").orElseThrow();
                 for (User u : store.listAllUsers()) {
                     if (u.userId() != user.userId()) {
@@ -998,6 +1288,301 @@ public final class NetworkServers {
             } finally {
                 if (socket != null) socket.close();
             }
+        }
+    }
+
+    // ===== WebHttpServer.java (Built-in JDK HttpServer for Web Client) =====
+    /**
+     * Lightweight HTTP Server (built into JDK 22, zero external dependencies).
+     * Serves the modern HTML/CSS/JS Web Client from web/ on port 8081,
+     * plus /api/config, /api/download, and /api/upload bridging browsers seamlessly
+     * into the exact same 3NF DataStore, RBAC, and Pub/Sub ecosystem as Swing Desktop.
+     */
+    public static class WebHttpServer {
+        private final int port;
+        private final Path webRoot;
+        private final DataStore store;
+        private final AuthService authService;
+        private final RbacService rbacService;
+        private final WorkspaceService workspaceService;
+        private final DocumentSessionManager docManager;
+        private final Rfc6455WebSocketServer wsServer;
+        private final int tcpPort;
+        private final int udpPort;
+        private final String multicastGroup;
+        private final int multicastPort;
+        private final SSLContext sslContext;
+        private final boolean aesEnabled;
+
+        private HttpServer server;
+
+        public WebHttpServer(int port, String webRootPath, DataStore store, AuthService authService,
+                             RbacService rbacService, WorkspaceService workspaceService,
+                             DocumentSessionManager docManager, Rfc6455WebSocketServer wsServer,
+                             int tcpPort, int udpPort, String multicastGroup, int multicastPort) {
+            this(port, webRootPath, store, authService, rbacService, workspaceService,
+                    docManager, wsServer, tcpPort, udpPort, multicastGroup, multicastPort, null, true);
+        }
+
+        public WebHttpServer(int port, String webRootPath, DataStore store, AuthService authService,
+                             RbacService rbacService, WorkspaceService workspaceService,
+                             DocumentSessionManager docManager, Rfc6455WebSocketServer wsServer,
+                             int tcpPort, int udpPort, String multicastGroup, int multicastPort,
+                             SSLContext sslContext, boolean aesEnabled) {
+            this.port = port;
+            this.webRoot = Paths.get(webRootPath).toAbsolutePath().normalize();
+            this.store = store;
+            this.authService = authService;
+            this.rbacService = rbacService;
+            this.workspaceService = workspaceService;
+            this.docManager = docManager;
+            this.wsServer = wsServer;
+            this.tcpPort = tcpPort;
+            this.udpPort = udpPort;
+            this.multicastGroup = multicastGroup;
+            this.multicastPort = multicastPort;
+            this.sslContext = sslContext;
+            this.aesEnabled = aesEnabled;
+        }
+
+        public void start() throws IOException {
+            if (sslContext != null) {
+                HttpsServer https = HttpsServer.create(new InetSocketAddress(port), 0);
+                https.setHttpsConfigurator(new HttpsConfigurator(sslContext));
+                server = https;
+            } else {
+                server = HttpServer.create(new InetSocketAddress(port), 0);
+            }
+            server.createContext("/api/config", this::handleConfig);
+            server.createContext("/api/download", this::handleDownload);
+            server.createContext("/api/upload", this::handleUpload);
+            server.createContext("/", this::handleStatic);
+            server.setExecutor(Executors.newCachedThreadPool());
+            server.start();
+            String scheme = sslContext != null ? "https" : "http";
+            System.out.println("[WEB] Web Client Server listening on " + scheme + "://0.0.0.0:" + getLocalPort());
+            try {
+                String lanIp = InetAddress.getLocalHost().getHostAddress();
+                System.out.println("[WEB] Open in browser: " + scheme + "://localhost:" + getLocalPort()
+                        + "  |  LAN: " + scheme + "://" + lanIp + ":" + getLocalPort());
+            } catch (Exception ignored) {}
+        }
+
+        public int getLocalPort() {
+            return server == null ? port : server.getAddress().getPort();
+        }
+
+        public void stop() {
+            if (server != null) server.stop(0);
+        }
+
+        private void handleConfig(HttpExchange ex) throws IOException {
+            if (!"GET".equalsIgnoreCase(ex.getRequestMethod())) {
+                sendJson(ex, 405, JsonUtil.obj("error", "Method not allowed"));
+                return;
+            }
+            String localIp = "127.0.0.1";
+            try { localIp = InetAddress.getLocalHost().getHostAddress(); } catch (Exception ignored) {}
+            sendJson(ex, 200, JsonUtil.obj(
+                    "wsPort", wsServer.getLocalPort(),
+                    "webPort", getLocalPort(),
+                    "tcpPort", tcpPort,
+                    "udpPort", udpPort,
+                    "localIp", localIp,
+                    "multicastGroup", multicastGroup,
+                    "multicastPort", multicastPort,
+                    "tlsEnabled", sslContext != null,
+                    "aesEnabled", aesEnabled
+            ));
+        }
+
+        private void handleDownload(HttpExchange ex) throws IOException {
+            if (!"GET".equalsIgnoreCase(ex.getRequestMethod())) {
+                sendJson(ex, 405, JsonUtil.obj("error", "Method not allowed"));
+                return;
+            }
+            Map<String, String> q = parseQuery(ex.getRequestURI().getRawQuery());
+            Optional<User> userOpt = authService.verifyToken(q.get("token"));
+            if (userOpt.isEmpty()) {
+                sendJson(ex, 401, JsonUtil.obj("error", "Token không hợp lệ hoặc đã hết hạn."));
+                return;
+            }
+            long docId;
+            try { docId = Long.parseLong(q.getOrDefault("docId", "0")); }
+            catch (NumberFormatException e) { sendJson(ex, 400, JsonUtil.obj("error", "docId không hợp lệ.")); return; }
+
+            Optional<DocumentRecord> docOpt = store.findDocumentById(docId);
+            if (docOpt.isEmpty()) {
+                sendJson(ex, 404, JsonUtil.obj("error", "Không tìm thấy tài liệu."));
+                return;
+            }
+            DocumentRecord doc = docOpt.get();
+            if (!rbacService.canRead(userOpt.get(), docId)) {
+                sendJson(ex, 403, JsonUtil.obj("error", "Bạn không có quyền tải file này."));
+                return;
+            }
+            Path p = workspaceService.resolveStoragePath(doc.storagePath());
+            if (!Files.exists(p) || !Files.isRegularFile(p)) {
+                sendJson(ex, 404, JsonUtil.obj("error", "File vật lý không tồn tại."));
+                return;
+            }
+            String sha = SecurityUtils.sha256File(p);
+            String encodedName = URLEncoder.encode(doc.docName(), StandardCharsets.UTF_8).replace("+", "%20");
+            boolean inline = "1".equals(q.get("inline")) || doc.docType() == DocType.PDF;
+            ex.getResponseHeaders().set("Content-Type", doc.mimeType());
+            ex.getResponseHeaders().set("Content-Disposition",
+                    (inline ? "inline" : "attachment") + "; filename*=UTF-8''" + encodedName);
+            ex.getResponseHeaders().set("X-Checksum-SHA256", sha);
+            ex.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
+            long size = Files.size(p);
+            ex.sendResponseHeaders(200, size);
+            try (OutputStream out = ex.getResponseBody(); InputStream in = new BufferedInputStream(Files.newInputStream(p))) {
+                byte[] buf = new byte[Protocol.CHUNK_SIZE];
+                int n;
+                while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+            }
+            store.appendAuditLog(userOpt.get().userId(), docId, "WEB_DOWNLOAD",
+                    ex.getRemoteAddress().getAddress().getHostAddress(), "Tải qua Web: " + doc.docName());
+        }
+
+        private void handleUpload(HttpExchange ex) throws IOException {
+            if ("OPTIONS".equalsIgnoreCase(ex.getRequestMethod())) {
+                ex.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
+                ex.getResponseHeaders().set("Access-Control-Allow-Methods", "POST, OPTIONS");
+                ex.getResponseHeaders().set("Access-Control-Allow-Headers", "Content-Type");
+                ex.sendResponseHeaders(204, -1);
+                return;
+            }
+            if (!"POST".equalsIgnoreCase(ex.getRequestMethod())) {
+                sendJson(ex, 405, JsonUtil.obj("error", "Method not allowed"));
+                return;
+            }
+            Map<String, String> q = parseQuery(ex.getRequestURI().getRawQuery());
+            Optional<User> userOpt = authService.verifyToken(q.get("token"));
+            if (userOpt.isEmpty()) {
+                sendJson(ex, 401, JsonUtil.obj("error", "Token không hợp lệ hoặc đã hết hạn."));
+                return;
+            }
+            User user = userOpt.get();
+            long wsId = Long.parseLong(q.getOrDefault("workspaceId", "1"));
+            String parentStr = q.get("parentDocId");
+            Long parentId = (parentStr == null || parentStr.isBlank() || "null".equals(parentStr)) ? null : Long.parseLong(parentStr);
+            if (parentId != null && !rbacService.canWrite(user, parentId)) {
+                sendJson(ex, 403, JsonUtil.obj("error", "Bạn không có quyền upload vào thư mục này."));
+                return;
+            }
+            String safeName = WorkspaceService.sanitizeFileName(q.getOrDefault("fileName", "upload.bin"));
+            Optional<DocumentRecord> existing = store.findDocumentByName(wsId, parentId, safeName);
+            if (existing.isPresent() && !rbacService.canWrite(user, existing.get().docId())) {
+                sendJson(ex, 403, JsonUtil.obj("error", "Không có quyền ghi đè file: " + safeName));
+                return;
+            }
+
+            String relPath = workspaceService.buildRelativePath(wsId, parentId, safeName);
+            Path target = workspaceService.resolveStoragePath(relPath);
+            Files.createDirectories(target.getParent());
+            Path tmp = target.resolveSibling(safeName + ".webtmp");
+            long total = 0;
+            try (InputStream in = new BufferedInputStream(ex.getRequestBody());
+                 OutputStream out = new BufferedOutputStream(Files.newOutputStream(tmp))) {
+                byte[] buf = new byte[Protocol.CHUNK_SIZE];
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    out.write(buf, 0, n);
+                    total += n;
+                    if (total > 50L * 1024L * 1024L) {
+                        Files.deleteIfExists(tmp);
+                        sendJson(ex, 413, JsonUtil.obj("error", "File vượt quá giới hạn 50MB."));
+                        return;
+                    }
+                }
+            }
+            String sha = SecurityUtils.sha256File(tmp);
+            Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+            DocType docType = WorkspaceService.detectDocType(safeName);
+            DocumentRecord doc;
+            if (existing.isPresent()) {
+                DocumentRecord old = existing.get();
+                doc = store.updateDocument(new DocumentRecord(old.docId(), old.workspaceId(), old.parentDocId(),
+                        safeName, docType, WorkspaceService.detectMimeType(docType, safeName),
+                        relPath, total, sha, old.currentRevision() + 1, old.ownerId(), false, old.updatedAt()));
+            } else {
+                doc = store.createDocument(wsId, parentId, safeName, docType,
+                        WorkspaceService.detectMimeType(docType, safeName), relPath, total, sha, user.userId());
+                PermissionLevel initLvl = store.findPermissionLevelByCode(rbacService.isSystemAdmin(user) ? "OWNER" : "EDITOR").orElseThrow();
+                store.upsertPermission(doc.docId(), user.userId(), initLvl.permLevelId(), user.userId());
+                PermissionLevel editorLvl = store.findPermissionLevelByCode("EDITOR").orElseThrow();
+                for (User u : store.listAllUsers()) {
+                    if (u.userId() != user.userId()) {
+                        store.upsertPermission(doc.docId(), u.userId(), editorLvl.permLevelId(), user.userId());
+                    }
+                }
+            }
+            if (docType == DocType.TEXT || docType == DocType.CODE) {
+                String txt = Files.readString(target, StandardCharsets.UTF_8);
+                store.createVersion(doc.docId(), doc.currentRevision(), txt, sha,
+                        "Upload qua Web bởi " + user.username(), user.userId());
+                docManager.reloadFromDisk(doc.docId());
+            }
+            String ip = ex.getRemoteAddress().getAddress().getHostAddress();
+            store.appendAuditLog(user.userId(), doc.docId(), "WEB_UPLOAD", ip,
+                    "Upload " + safeName + " (" + total + " bytes, SHA-256=" + sha.substring(0, 12) + "...)");
+            wsServer.notifyDirChanged(wsId, parentId, "UPLOAD", safeName, user.username());
+            sendJson(ex, 200, JsonUtil.obj("ok", true, "docId", doc.docId(), "fileName", safeName,
+                    "fileSize", total, "checksumSha256", sha));
+        }
+
+        private void handleStatic(HttpExchange ex) throws IOException {
+            String path = ex.getRequestURI().getPath();
+            if (path == null || path.equals("/") || path.isEmpty()) path = "/index.html";
+            if (path.startsWith("/")) path = path.substring(1);
+            Path resolved = webRoot.resolve(path).normalize();
+            if (!resolved.startsWith(webRoot) || !Files.exists(resolved) || Files.isDirectory(resolved)) {
+                byte[] msg = "404 Not Found".getBytes(StandardCharsets.UTF_8);
+                ex.getResponseHeaders().set("Content-Type", "text/plain; charset=utf-8");
+                ex.sendResponseHeaders(404, msg.length);
+                try (OutputStream out = ex.getResponseBody()) { out.write(msg); }
+                return;
+            }
+            String mime = contentTypeFor(resolved.getFileName().toString());
+            byte[] bytes = Files.readAllBytes(resolved);
+            ex.getResponseHeaders().set("Content-Type", mime);
+            ex.getResponseHeaders().set("Cache-Control", "no-cache");
+            ex.sendResponseHeaders(200, bytes.length);
+            try (OutputStream out = ex.getResponseBody()) { out.write(bytes); }
+        }
+
+        private String contentTypeFor(String name) {
+            String l = name.toLowerCase(Locale.ROOT);
+            if (l.endsWith(".html")) return "text/html; charset=utf-8";
+            if (l.endsWith(".css")) return "text/css; charset=utf-8";
+            if (l.endsWith(".js")) return "application/javascript; charset=utf-8";
+            if (l.endsWith(".json")) return "application/json; charset=utf-8";
+            if (l.endsWith(".svg")) return "image/svg+xml";
+            if (l.endsWith(".png")) return "image/png";
+            return "application/octet-stream";
+        }
+
+        private void sendJson(HttpExchange ex, int status, Map<String, Object> body) throws IOException {
+            byte[] bytes = JsonUtil.stringify(body).getBytes(StandardCharsets.UTF_8);
+            ex.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
+            ex.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
+            ex.sendResponseHeaders(status, bytes.length);
+            try (OutputStream out = ex.getResponseBody()) { out.write(bytes); }
+        }
+
+        private Map<String, String> parseQuery(String raw) {
+            Map<String, String> map = new HashMap<>();
+            if (raw == null || raw.isBlank()) return map;
+            for (String pair : raw.split("&")) {
+                int eq = pair.indexOf('=');
+                if (eq > 0) {
+                    String k = URLDecoder.decode(pair.substring(0, eq), StandardCharsets.UTF_8);
+                    String v = URLDecoder.decode(pair.substring(eq + 1), StandardCharsets.UTF_8);
+                    map.put(k, v);
+                }
+            }
+            return map;
         }
     }
 }

@@ -19,3 +19,6 @@ Desktop.ini
 *.tmp
 *.part
 ~$*.docx
+
+# Legacy SQL Server native DLL
+lib/mssql-jdbc*

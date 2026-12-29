@@ -1,33 +1,23 @@
 package com.collabcommander;
 
-import com.collabcommander.client.MainCommanderFrame.CollabEditorPanel;
-import com.collabcommander.client.MainCommanderFrame.FileUtils;
-import com.collabcommander.client.MainCommanderFrame.SharePermissionDialog;
-import com.collabcommander.client.MainCommanderFrame.Theme;
-import com.collabcommander.client.MainCommanderFrame.VersionHistoryDialog;
-import com.collabcommander.client.MainCommanderFrame.WhiteboardPanel;
 import com.collabcommander.client.NetworkClients.*;
 import com.collabcommander.common.CoreUtils.JsonUtil;
 import com.collabcommander.common.CoreUtils.Models.*;
-import com.collabcommander.common.CoreUtils.Protocol.FileTransferHeader;
-import com.collabcommander.common.CoreUtils.Protocol.FileTransferResponse;
-import com.collabcommander.common.CoreUtils.Protocol.TcpCommand;
 import com.collabcommander.common.CoreUtils.Protocol;
+import com.collabcommander.common.CoreUtils.Protocol.FileTransferResponse;
 import com.collabcommander.common.CoreUtils.SecurityUtils;
 import com.collabcommander.common.OtEngine.OtTransformer;
 import com.collabcommander.common.OtEngine.TextDiff;
 import com.collabcommander.common.OtEngine.TextOp;
 import com.collabcommander.server.DataStore.EmbeddedDataStore;
-import com.collabcommander.server.DataStore.JdbcDataStore;
-import com.collabcommander.server.DataStore;
-import com.collabcommander.server.NetworkServers.*;
 import com.collabcommander.server.ServerMain;
-import com.collabcommander.server.Services.*;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.*;
+import javax.crypto.SecretKey;
+import javax.net.ssl.SSLContext;
 
 /**
  * Zero-dependency comprehensive automated test suite covering:
@@ -58,11 +48,13 @@ public class TestRunner {
         runTest("TextDiff Line Diff", TestRunner::testDiff);
         runTest("RFC 6455 WebSocket Framing (7/16/64-bit + UTF-8)", TestRunner::testWsFraming);
         runTest("EmbeddedDataStore 3NF FK/UK & Persistence", TestRunner::testDataStore3nf);
-        runTest("E2E Integration (WS + OT + PubSub + RBAC + Version + WB + TCP + UDP)", TestRunner::testEndToEnd);
+        runTest("AES-256-GCM Encrypt/Decrypt & Tamper Check", TestRunner::testAesGcm);
+        runTest("E2E Integration (WS + OT + PubSub + Chat + Cursor + RBAC + WB + TCP + UDP + Web)", TestRunner::testEndToEnd);
+        runTest("TLS/SSL Encrypted Server (wss:// + https:// + SSLSocket)", TestRunner::testTlsEndToEnd);
 
         System.out.println("==========================================");
         System.out.printf("RESULT: %d passed, %d failed%n", passed, failed);
-        if (failed > 0) System.exit(1);
+        System.exit(failed > 0 ? 1 : 0);
     }
 
     private interface TestCase { void run() throws Exception; }
@@ -107,10 +99,10 @@ public class TestRunner {
     }
 
     private static void testSecurity() {
-        String h1 = SecurityUtils.hashPassword("alice123");
-        String h2 = SecurityUtils.hashPassword("alice123");
+        String h1 = SecurityUtils.hashPassword("hieu123");
+        String h2 = SecurityUtils.hashPassword("hieu123");
         assertTrue(!h1.equals(h2), "Salt must be random");
-        assertTrue(SecurityUtils.verifyPassword("alice123", h1), "Valid password must verify");
+        assertTrue(SecurityUtils.verifyPassword("hieu123", h1), "Valid password must verify");
         assertTrue(!SecurityUtils.verifyPassword("wrong", h1), "Invalid password must fail");
         assertEq(64, SecurityUtils.sha256String("abc").length(), "SHA-256 hex length must be 64");
     }
@@ -197,11 +189,11 @@ public class TestRunner {
         try {
             EmbeddedDataStore s1 = new EmbeddedDataStore(tmp.resolve("db").toString(), tmp.resolve("files").toString());
             s1.init();
-            assertTrue(s1.findUserByUsername("alice").isPresent(), "Seed user alice missing");
+            assertTrue(s1.findUserByUsername("hieu").isPresent(), "Seed user hieu missing");
             // Duplicate username must throw UK violation
             boolean threw = false;
             try {
-                s1.createUser("alice", "dup@test.local", "h", "Dup", 2);
+                s1.createUser("hieu", "dup@test.local", "h", "Dup", 2);
             } catch (IllegalArgumentException e) {
                 threw = true;
             }
@@ -232,6 +224,7 @@ public class TestRunner {
         cfg.setProperty("db.embedded.dir", tmp.resolve("db").toString());
         cfg.setProperty("storage.root", tmp.resolve("files").toString());
         cfg.setProperty("server.ws.port", "0");
+        cfg.setProperty("server.web.port", "0");
         cfg.setProperty("server.tcp.port", "0");
         cfg.setProperty("server.udp.port", "0");
         cfg.setProperty("server.multicast.port", "19888");
@@ -250,9 +243,9 @@ public class TestRunner {
             bob.connect();
             viewer.connect();
 
-            Map<String, Object> aAuth = alice.request(JsonUtil.obj("type", Protocol.MSG_AUTH_LOGIN, "username", "alice", "password", "alice123"), 5000);
-            Map<String, Object> bAuth = bob.request(JsonUtil.obj("type", Protocol.MSG_AUTH_LOGIN, "username", "bob", "password", "bob123"), 5000);
-            viewer.request(JsonUtil.obj("type", Protocol.MSG_AUTH_LOGIN, "username", "viewer1", "password", "viewer123"), 5000);
+            Map<String, Object> aAuth = alice.request(JsonUtil.obj("type", Protocol.MSG_AUTH_LOGIN, "username", "hieu", "password", "hieu123"), 5000);
+            Map<String, Object> bAuth = bob.request(JsonUtil.obj("type", Protocol.MSG_AUTH_LOGIN, "username", "cuong", "password", "cuong123"), 5000);
+            viewer.request(JsonUtil.obj("type", Protocol.MSG_AUTH_LOGIN, "username", "hau", "password", "hau123"), 5000);
             String aToken = JsonUtil.getString(aAuth, "token", "");
             assertTrue(!aToken.isEmpty() && !JsonUtil.getString(bAuth, "token", "").isEmpty(), "Auth token missing");
 
@@ -263,12 +256,97 @@ public class TestRunner {
             Map<String, Object> createdDoc = (Map<String, Object>) created.get("document");
             long docId = JsonUtil.getLong(createdDoc, "docId", 0);
 
-            // Grant EDITOR to bob and VIEWER to viewer1
-            List<Object> allUsers = (List<Object>) alice.request(JsonUtil.obj("type", Protocol.MSG_PERM_LIST, "docId", docId), 5000).get("users");
+            // Verify non-admin (alice) is BLOCKED from PERM_LIST / PERM_SET even as doc creator
+            boolean aliceDenied = false;
+            try {
+                alice.request(JsonUtil.obj("type", Protocol.MSG_PERM_LIST, "docId", docId), 5000);
+            } catch (IOException expected) {
+                aliceDenied = expected.getMessage().contains("ADMIN");
+            }
+            assertTrue(aliceDenied, "Non-admin alice must NOT view/edit permissions");
+
+            // Admin manages RBAC permissions: grant VIEWER to viewer1
+            WsClient admin = new WsClient("127.0.0.1", wsPort);
+            admin.connect();
+            admin.request(JsonUtil.obj("type", Protocol.MSG_AUTH_LOGIN, "username", "admin", "password", "admin123"), 5000);
+            List<Object> allUsers = (List<Object>) admin.request(JsonUtil.obj("type", Protocol.MSG_PERM_LIST, "docId", docId), 5000).get("users");
             long viewerId = allUsers.stream().map(u -> (Map<String, Object>) u)
-                    .filter(u -> "viewer1".equals(JsonUtil.getString(u, "username", "")))
+                    .filter(u -> "hau".equals(JsonUtil.getString(u, "username", "")))
                     .mapToLong(u -> JsonUtil.getLong(u, "userId", 0)).findFirst().orElseThrow();
-            alice.request(JsonUtil.obj("type", Protocol.MSG_PERM_SET, "docId", docId, "userId", viewerId, "permCode", "VIEWER"), 5000);
+            admin.request(JsonUtil.obj("type", Protocol.MSG_PERM_SET, "docId", docId, "userId", viewerId, "permCode", "VIEWER"), 5000);
+            // Notification test: ALL members (admin + cuong) receive NOTIFY when hieu creates a file
+            CountDownLatch adminAlertLatch = new CountDownLatch(1);
+            CountDownLatch cuongAlertLatch = new CountDownLatch(1);
+            admin.addEventListener(m -> {
+                if ("NOTIFY".equals(JsonUtil.getString(m, "type", ""))
+                        && "hieu".equals(JsonUtil.getString(m, "actor", ""))) {
+                    adminAlertLatch.countDown();
+                }
+            });
+            bob.addEventListener(m -> {
+                if ("NOTIFY".equals(JsonUtil.getString(m, "type", ""))
+                        && "hieu".equals(JsonUtil.getString(m, "actor", ""))) {
+                    cuongAlertLatch.countDown();
+                }
+            });
+            alice.request(JsonUtil.obj("type", Protocol.MSG_DOC_CREATE, "workspaceId", 1L,
+                    "docName", "BaoCaoMoi.txt", "docType", "TEXT", "content", "alert test"), 5000);
+            assertTrue(adminAlertLatch.await(3, TimeUnit.SECONDS), "Admin must receive live NOTIFY on file create");
+            assertTrue(cuongAlertLatch.await(3, TimeUnit.SECONDS), "Members must ALSO receive live NOTIFY on file create");
+            List<Object> alertHist = (List<Object>) alice.request(JsonUtil.obj("type", "ALERTS_LIST"), 5000).get("alerts");
+            assertTrue(!alertHist.isEmpty(), "ALERTS_LIST must return persisted alerts for all users");
+
+            // Admin-only MEMBER_STATS test: shows online status & active seconds
+            Map<String, Object> mStats = admin.request(JsonUtil.obj("type", "MEMBER_STATS"), 5000);
+            List<Object> membersList = (List<Object>) mStats.getOrDefault("members", List.of());
+            assertTrue(membersList.size() >= 4, "MEMBER_STATS must list all members");
+            boolean hieuOnline = membersList.stream().map(x -> (Map<String, Object>) x)
+                    .anyMatch(x -> "hieu".equals(JsonUtil.getString(x, "username", "")) && JsonUtil.getBoolean(x, "online", false));
+            assertTrue(hieuOnline, "hieu must be marked online in MEMBER_STATS");
+            boolean hieuBlockedStats = false;
+            try { alice.request(JsonUtil.obj("type", "MEMBER_STATS"), 5000); } catch (IOException ex) { hieuBlockedStats = true; }
+            assertTrue(hieuBlockedStats, "Non-admin must NOT access MEMBER_STATS");
+
+            // Admin-only ADMIN_CREATE_USER test: create new member & verify non-admin blocked
+            boolean hieuBlockedCreate = false;
+            try {
+                alice.request(JsonUtil.obj("type", "ADMIN_CREATE_USER", "username", "hack", "password", "123456"), 5000);
+            } catch (IOException ex) { hieuBlockedCreate = true; }
+            assertTrue(hieuBlockedCreate, "Non-admin must NOT create accounts via ADMIN_CREATE_USER");
+            Map<String, Object> newMem = admin.request(JsonUtil.obj(
+                    "type", "ADMIN_CREATE_USER", "username", "minh1", "password", "minh123",
+                    "fullName", "Minh Test", "roleCode", "MEMBER", "defaultPerm", "EDITOR"), 5000);
+            assertEq("ADMIN_CREATE_USER", newMem.get("type"), "Admin must create new member");
+            admin.close();
+
+            // Verify creating real WORD (.docx) and PDF (.pdf) documents + DOCX preview extraction
+            Map<String, Object> pdfCreated = alice.request(JsonUtil.obj(
+                    "type", Protocol.MSG_DOC_CREATE, "workspaceId", 1L,
+                    "docName", "BaoCao.pdf", "docType", "PDF", "content", ""), 5000);
+            assertEq("PDF", JsonUtil.getString((Map<String, Object>) pdfCreated.get("document"), "docType", ""), "PDF docType");
+            byte[] pdfBytes = Files.readAllBytes(tmp.resolve("files/ws_shared_cmp180/BaoCao.pdf"));
+            assertTrue(new String(pdfBytes, 0, 8, StandardCharsets.ISO_8859_1).startsWith("%PDF-1.4"), "Valid PDF header");
+
+            Map<String, Object> docxCreated = alice.request(JsonUtil.obj(
+                    "type", Protocol.MSG_DOC_CREATE, "workspaceId", 1L,
+                    "docName", "DeCuong.docx", "docType", "WORD", "content", "Xin chao Word!"), 5000);
+            long docxId = JsonUtil.getLong((Map<String, Object>) docxCreated.get("document"), "docId", 0);
+            assertEq("WORD", JsonUtil.getString((Map<String, Object>) docxCreated.get("document"), "docType", ""), "WORD docType");
+            byte[] docxBytes = Files.readAllBytes(tmp.resolve("files/ws_shared_cmp180/DeCuong.docx"));
+            assertTrue(docxBytes.length > 100 && docxBytes[0] == 'P' && docxBytes[1] == 'K', "Valid DOCX ZIP header");
+            Map<String, Object> docxPreview = alice.request(JsonUtil.obj("type", Protocol.MSG_SUBSCRIBE, "topic", "doc:" + docxId), 5000);
+            assertEq("Xin chao Word!", JsonUtil.getString(docxPreview, "content", ""), "DOCX preview text must extract cleanly");
+            assertTrue(!JsonUtil.getBoolean(docxPreview, "readOnlyPreview", true), "DOCX must be editable realtime like Google Docs");
+            long docxRev = JsonUtil.getLong(docxPreview, "revision", 0);
+            // Both hieu and cuong edit the same .docx simultaneously!
+            bob.request(JsonUtil.obj("type", Protocol.MSG_SUBSCRIBE, "topic", "doc:" + docxId), 5000);
+            alice.request(JsonUtil.obj("type", Protocol.MSG_OT_OP, "docId", docxId, "baseRevision", docxRev,
+                    "op", TextOp.insert(0, "[HIEU] ", "hieu").toMap()), 5000);
+            bob.request(JsonUtil.obj("type", Protocol.MSG_OT_OP, "docId", docxId, "baseRevision", docxRev,
+                    "op", TextOp.insert(14, " [CUONG]", "cuong").toMap()), 5000);
+            String mergedDocxText = com.collabcommander.server.Services.WorkspaceService.extractDocxPreviewText(
+                    tmp.resolve("files/ws_shared_cmp180/DeCuong.docx"));
+            assertEq("[HIEU] Xin chao Word! [CUONG]", mergedDocxText, "Saved .docx on disk must contain BOTH users' edits!");
 
             // Subscribe all 3 clients
             CountDownLatch bobGotAlice = new CountDownLatch(1);
@@ -348,21 +426,144 @@ public class TestRunner {
             UdpPresenceClient ub = new UdpPresenceClient("127.0.0.1", udpPort);
             ua.start(m -> {});
             ub.start(m -> {
-                if ("alice".equals(JsonUtil.getString(m, "username", ""))
+                if ("hieu".equals(JsonUtil.getString(m, "username", ""))
                         && JsonUtil.getInt(m, "caret", -1) == 7) {
                     udpLatch.countDown();
                 }
             });
-            ub.sendCursor("bob", docId, 3);
+            ub.sendCursor("cuong", docId, 3);
             Thread.sleep(100);
-            ua.sendCursor("alice", docId, 7);
+            ua.sendCursor("hieu", docId, 7);
             assertTrue(udpLatch.await(3, TimeUnit.SECONDS), "Bob must receive Alice's UDP cursor");
             ua.close();
             ub.close();
 
+            // Built-in Web HTTP Server test (/api/config, static index.html, upload & download)
+            int webPort = srv.getWebPort();
+            java.net.http.HttpClient http = java.net.http.HttpClient.newHttpClient();
+            var cfgResp = http.send(java.net.http.HttpRequest.newBuilder()
+                    .uri(java.net.URI.create("http://127.0.0.1:" + webPort + "/api/config")).GET().build(),
+                    java.net.http.HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            assertEq(200, cfgResp.statusCode(), "GET /api/config status");
+            Map<String, Object> cfgJson = JsonUtil.parseObject(cfgResp.body());
+            assertEq((long) wsPort, JsonUtil.getLong(cfgJson, "wsPort", -1), "/api/config wsPort mismatch");
+
+            var htmlResp = http.send(java.net.http.HttpRequest.newBuilder()
+                    .uri(java.net.URI.create("http://127.0.0.1:" + webPort + "/")).GET().build(),
+                    java.net.http.HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            assertEq(200, htmlResp.statusCode(), "GET / status");
+            assertTrue(htmlResp.body().contains("CollabCommander"), "index.html must contain brand");
+
+            byte[] webPayload = "Xin chào từ Web HTTP upload!".getBytes(StandardCharsets.UTF_8);
+            var upHttp = http.send(java.net.http.HttpRequest.newBuilder()
+                    .uri(java.net.URI.create("http://127.0.0.1:" + webPort + "/api/upload?token=" + aToken + "&workspaceId=1&fileName=web_note.txt"))
+                    .POST(java.net.http.HttpRequest.BodyPublishers.ofByteArray(webPayload)).build(),
+                    java.net.http.HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            assertEq(200, upHttp.statusCode(), "POST /api/upload status: " + upHttp.body());
+            long webDocId = JsonUtil.getLong(JsonUtil.parseObject(upHttp.body()), "docId", 0);
+            var dlHttp = http.send(java.net.http.HttpRequest.newBuilder()
+                    .uri(java.net.URI.create("http://127.0.0.1:" + webPort + "/api/download?token=" + aToken + "&docId=" + webDocId))
+                    .GET().build(),
+                    java.net.http.HttpResponse.BodyHandlers.ofByteArray());
+            assertEq(200, dlHttp.statusCode(), "GET /api/download status");
+            assertEq(SecurityUtils.sha256Bytes(webPayload), SecurityUtils.sha256Bytes(dlHttp.body()), "HTTP upload/download SHA-256 mismatch");
+
+            // Realtime Chat Pub/Sub & Colored Cursor over WebSocket
+            CountDownLatch chatLatch = new CountDownLatch(1);
+            CountDownLatch cursorLatch = new CountDownLatch(1);
+            bob.addEventListener(m -> {
+                String t = JsonUtil.getString(m, "type", "");
+                if (Protocol.MSG_CHAT_MSG.equals(t)
+                        && "Xin chào từ Hiệu!".equals(JsonUtil.getString(m, "text", ""))
+                        && !JsonUtil.getString(m, "color", "").isBlank()) {
+                    chatLatch.countDown();
+                } else if (Protocol.MSG_CURSOR_MOVE.equals(t)
+                        && "hieu".equals(JsonUtil.getString(m, "username", ""))
+                        && JsonUtil.getInt(m, "line", 0) == 4) {
+                    cursorLatch.countDown();
+                }
+            });
+            alice.request(JsonUtil.obj("type", Protocol.MSG_CHAT_SEND, "docId", docId, "text", "Xin chào từ Hiệu!"), 4000);
+            alice.sendFireAndForget(JsonUtil.obj("type", Protocol.MSG_CURSOR_MOVE, "docId", docId, "caret", 12, "line", 4, "col", 3));
+            assertTrue(chatLatch.await(3, TimeUnit.SECONDS), "Bob must receive Alice's realtime CHAT_MSG");
+            assertTrue(cursorLatch.await(3, TimeUnit.SECONDS), "Bob must receive Alice's colored CURSOR_MOVE");
+
+            // Late joiner (hau) MUST see prior chatHistory when opening the same doc!
+            Map<String, Object> hauDocState = viewer.request(JsonUtil.obj("type", Protocol.MSG_SUBSCRIBE, "topic", "doc:" + docId), 5000);
+            List<Object> hist = (List<Object>) hauDocState.getOrDefault("chatHistory", List.of());
+            assertTrue(hist.stream().map(x -> (Map<String, Object>) x)
+                    .anyMatch(x -> "Xin chào từ Hiệu!".equals(JsonUtil.getString(x, "text", ""))),
+                    "Late joiner must receive saved chatHistory!");
+
             alice.close();
             bob.close();
             viewer.close();
+        } finally {
+            srv.stop();
+            deleteTree(tmp);
+        }
+    }
+
+    private static void testAesGcm() {
+        SecretKey key = SecurityUtils.deriveAesKey("CollabCommander-CMP180-AES256-GCM-Key");
+        SecretKey wrongKey = SecurityUtils.deriveAesKey("wrong-passphrase");
+        String secret = "Dữ liệu mật CMP180 — Tổng hợp AES-256-GCM!";
+        String enc = SecurityUtils.encryptTextAesGcm(secret, key);
+        assertEq(secret, SecurityUtils.decryptTextAesGcm(enc, key), "AES-256-GCM round-trip");
+        boolean wrongRejected = false;
+        try { SecurityUtils.decryptTextAesGcm(enc, wrongKey); } catch (Exception expected) { wrongRejected = true; }
+        assertTrue(wrongRejected, "Wrong AES key must fail GCM authentication");
+        byte[] raw = Base64.getDecoder().decode(enc);
+        raw[raw.length - 1] ^= 0x01;
+        boolean tamperRejected = false;
+        try { SecurityUtils.decryptAesGcm(raw, key); } catch (Exception expected) { tamperRejected = true; }
+        assertTrue(tamperRejected, "Tampered ciphertext must fail GCM tag check");
+    }
+
+    private static void testTlsEndToEnd() throws Exception {
+        Path ks = Paths.get("cert/collab_keystore.p12");
+        assertTrue(Files.exists(ks), "TLS keystore cert/collab_keystore.p12 must exist");
+        Path tmp = Files.createTempDirectory("cc_tls_test");
+        Properties cfg = new Properties();
+        cfg.setProperty("db.mode", "embedded");
+        cfg.setProperty("db.embedded.dir", tmp.resolve("db").toString());
+        cfg.setProperty("storage.root", tmp.resolve("files").toString());
+        cfg.setProperty("tls.enabled", "true");
+        cfg.setProperty("tls.keystore", ks.toString());
+        cfg.setProperty("tls.password", "collab123");
+        cfg.setProperty("server.ws.port", "0");
+        cfg.setProperty("server.web.port", "0");
+        cfg.setProperty("server.tcp.port", "0");
+        cfg.setProperty("server.udp.port", "0");
+        cfg.setProperty("server.multicast.port", "19889");
+        ServerMain srv = new ServerMain(cfg);
+        srv.start();
+        try {
+            SSLContext trustAll = SecurityUtils.createTrustAllSslContext();
+            WsClient wss = new WsClient("127.0.0.1", srv.getWsPort(), trustAll);
+            wss.connect();
+            Map<String, Object> resp = wss.request(JsonUtil.obj(
+                    "type", Protocol.MSG_AUTH_LOGIN, "username", "hieu", "password", "hieu123"), 5000);
+            assertEq(Protocol.MSG_AUTH_OK, resp.get("type"), "wss:// AUTH_LOGIN over TLS must succeed");
+            String token = JsonUtil.getString(resp, "token", "");
+            wss.close();
+
+            // Verify TLS TCP file upload via SSLSocket
+            Path src = tmp.resolve("tls_secret.txt");
+            byte[] payload = "Nội dung bảo mật truyền qua TLS SSLSocket!".getBytes(StandardCharsets.UTF_8);
+            Files.write(src, payload);
+            TcpFileClient tlsTcp = new TcpFileClient("127.0.0.1", srv.getTcpPort(), trustAll);
+            FileTransferResponse up = tlsTcp.upload(token, 1, null, src, null);
+            assertTrue(up.ok(), "TLS TCP upload must succeed: " + up.message());
+            assertEq(SecurityUtils.sha256Bytes(payload), up.checksumSha256(), "TLS upload SHA-256 mismatch");
+
+            // Verify https:// /api/config returns tlsEnabled=true
+            var httpsClient = java.net.http.HttpClient.newBuilder().sslContext(trustAll).build();
+            var cfgResp = httpsClient.send(java.net.http.HttpRequest.newBuilder()
+                    .uri(java.net.URI.create("https://127.0.0.1:" + srv.getWebPort() + "/api/config")).GET().build(),
+                    java.net.http.HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            assertEq(200, cfgResp.statusCode(), "https:// /api/config must return 200");
+            assertTrue(JsonUtil.getBoolean(JsonUtil.parseObject(cfgResp.body()), "tlsEnabled", false), "tlsEnabled must be true");
         } finally {
             srv.stop();
             deleteTree(tmp);
