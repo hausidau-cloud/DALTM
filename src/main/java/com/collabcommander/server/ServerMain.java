@@ -27,11 +27,13 @@ public class ServerMain {
     private final DataStore store;
     private final Rfc6455WebSocketServer wsServer;
     private final WebHttpServer webServer;
+    private final SinglePortProxy singlePortProxy;
     private final FileTransferServer tcpServer;
     private final UdpPresenceServer udpServer;
     private final MulticastAnnouncer multicastAnnouncer;
     private final boolean tlsEnabled;
     private final boolean aesEnabled;
+    private final boolean singlePortMode;
 
     public ServerMain(Properties cfg) {
         String mode = cfg.getProperty("db.mode", "embedded").trim();
@@ -49,7 +51,15 @@ public class ServerMain {
         }
         this.store.init();
 
-        this.tlsEnabled = Boolean.parseBoolean(cfg.getProperty("tls.enabled", "false").trim());
+        String publicPortStr = cfg.getProperty("server.public.port", "").trim();
+        this.singlePortMode = !publicPortStr.isEmpty()
+                || Boolean.parseBoolean(cfg.getProperty("server.single.port", "false").trim());
+        int publicPort = publicPortStr.isEmpty()
+                ? Integer.parseInt(cfg.getProperty("server.web.port", "8081"))
+                : Integer.parseInt(publicPortStr);
+
+        // In cloud single-port mode (Render/Railway), TLS/WSS is terminated at the platform edge.
+        this.tlsEnabled = !singlePortMode && Boolean.parseBoolean(cfg.getProperty("tls.enabled", "false").trim());
         this.aesEnabled = Boolean.parseBoolean(cfg.getProperty("security.aes.enabled", "true").trim());
         SSLContext sslContext = null;
         if (tlsEnabled) {
@@ -58,8 +68,8 @@ public class ServerMain {
             sslContext = SecurityUtils.loadSslContext(ksPath, ksPass);
         }
 
-        int wsPort = Integer.parseInt(cfg.getProperty("server.ws.port", String.valueOf(Protocol.DEFAULT_WS_PORT)));
-        int webPort = Integer.parseInt(cfg.getProperty("server.web.port", "8081"));
+        int wsPort = singlePortMode ? 0 : Integer.parseInt(cfg.getProperty("server.ws.port", String.valueOf(Protocol.DEFAULT_WS_PORT)));
+        int webPort = singlePortMode ? 0 : Integer.parseInt(cfg.getProperty("server.web.port", "8081"));
         int tcpPort = Integer.parseInt(cfg.getProperty("server.tcp.port", String.valueOf(Protocol.DEFAULT_TCP_PORT)));
         int udpPort = Integer.parseInt(cfg.getProperty("server.udp.port", String.valueOf(Protocol.DEFAULT_UDP_PORT)));
         String mcGroup = cfg.getProperty("server.multicast.group", Protocol.DEFAULT_MULTICAST_GROUP);
@@ -77,7 +87,8 @@ public class ServerMain {
         this.wsServer = new Rfc6455WebSocketServer(wsPort, store, authService, rbacService,
                 workspaceService, versionService, docManager, broker, sslContext);
         this.webServer = new WebHttpServer(webPort, webRoot, store, authService, rbacService,
-                workspaceService, docManager, wsServer, tcpPort, udpPort, mcGroup, mcPort, sslContext, aesEnabled);
+                workspaceService, docManager, wsServer, tcpPort, udpPort, mcGroup, mcPort, sslContext, aesEnabled, singlePortMode);
+        this.singlePortProxy = singlePortMode ? new SinglePortProxy(publicPort, 0, 0) : null;
         this.tcpServer = new FileTransferServer(tcpPort, store, authService, rbacService,
                 workspaceService, docManager, wsServer, sslContext);
         this.udpServer = new UdpPresenceServer(udpPort);
@@ -88,27 +99,36 @@ public class ServerMain {
         System.out.println("==========================================================");
         System.out.println("  CollabCommander Server (CMP180 - Desktop + Web Realtime)");
         System.out.println("  DataStore : " + store.getModeName());
-        System.out.println("  Security  : TLS/SSL=" + (tlsEnabled ? "ON (wss/https/SSL)" : "OFF (dev)")
+        System.out.println("  Mode      : " + (singlePortMode ? "CLOUD SINGLE-PORT (HTTP + WSS proxy)" : "LOCAL / LAN MULTI-PORT"));
+        System.out.println("  Security  : TLS/SSL=" + (tlsEnabled ? "ON (wss/https/SSL)" : (singlePortMode ? "EDGE TLS (Render/Proxy)" : "OFF (dev)"))
                 + " | AES-256-GCM=" + (aesEnabled ? "READY" : "OFF") + " | PBKDF2 + SHA-256");
         System.out.println("  Demo users: admin/admin123 | hieu/hieu123 | cuong/cuong123 | hau/hau123");
         System.out.println("==========================================================");
         wsServer.start();
         webServer.start();
+        if (singlePortMode && singlePortProxy != null) {
+            SinglePortProxy activeProxy = new SinglePortProxy(singlePortProxy.getLocalPort(), webServer.getLocalPort(), wsServer.getLocalPort());
+            this.cloudProxyRef = activeProxy;
+            activeProxy.start();
+        }
         tcpServer.start();
         udpServer.start();
-        multicastAnnouncer.start();
+        if (!singlePortMode) multicastAnnouncer.start();
     }
 
+    private volatile SinglePortProxy cloudProxyRef;
+
     public void stop() {
-        multicastAnnouncer.stop();
+        if (!singlePortMode) multicastAnnouncer.stop();
         udpServer.stop();
         tcpServer.stop();
+        if (cloudProxyRef != null) cloudProxyRef.stop();
         webServer.stop();
         wsServer.stop();
     }
 
     public int getWsPort() { return wsServer.getLocalPort(); }
-    public int getWebPort() { return webServer.getLocalPort(); }
+    public int getWebPort() { return cloudProxyRef != null ? cloudProxyRef.getLocalPort() : webServer.getLocalPort(); }
     public int getTcpPort() { return tcpServer.getLocalPort(); }
     public int getUdpPort() { return udpServer.getLocalPort(); }
     public DataStore getStore() { return store; }
@@ -123,7 +143,23 @@ public class ServerMain {
                 System.err.println("[CFG] Failed to load config/db.properties: " + e.getMessage());
             }
         }
+        // Environment variable overrides (Render / Railway / Docker / Cloud)
+        overrideEnv(p, "DB_MODE", "db.mode");
+        overrideEnv(p, "JDBC_DRIVER", "jdbc.driver");
+        overrideEnv(p, "JDBC_URL", "jdbc.url");
+        overrideEnv(p, "JDBC_USER", "jdbc.user");
+        overrideEnv(p, "JDBC_PASSWORD", "jdbc.password");
+        overrideEnv(p, "STORAGE_ROOT", "storage.root");
+        overrideEnv(p, "TLS_ENABLED", "tls.enabled");
+        overrideEnv(p, "AES_ENABLED", "security.aes.enabled");
+        overrideEnv(p, "PORT", "server.public.port");
+        overrideEnv(p, "SINGLE_PORT", "server.single.port");
         return p;
+    }
+
+    private static void overrideEnv(Properties p, String envKey, String propKey) {
+        String val = System.getenv(envKey);
+        if (val != null && !val.isBlank()) p.setProperty(propKey, val.trim());
     }
 
     public static void main(String[] args) throws IOException {

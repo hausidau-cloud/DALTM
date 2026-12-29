@@ -75,6 +75,9 @@
 
   function wsUrl() {
     const proto = (state.cfg.tlsEnabled || location.protocol === 'https:') ? 'wss:' : 'ws:';
+    if (state.cfg.sameOriginWs) {
+      return `${proto}//${location.host}/ws`;
+    }
     const host = location.hostname || '127.0.0.1';
     return `${proto}//${host}:${state.cfg.wsPort}`;
   }
@@ -104,16 +107,18 @@
       if (res.ok) state.cfg = await res.json();
     } catch (_) {}
     if ($('authWsTarget')) $('authWsTarget').textContent = wsUrl();
-    $('sfWs').textContent = ':' + state.cfg.wsPort;
-    $('sfWeb').textContent = ':' + state.cfg.webPort;
+    $('sfWs').textContent = state.cfg.sameOriginWs ? '/ws' : (':' + state.cfg.wsPort);
+    $('sfWeb').textContent = state.cfg.sameOriginWs ? (location.port ? ':' + location.port : '443') : (':' + state.cfg.webPort);
     $('sfTcp').textContent = ':' + state.cfg.tcpPort;
     $('sfUdp').textContent = ':' + state.cfg.udpPort;
-    $('kpiWs').textContent = ':' + state.cfg.wsPort;
-    $('kpiWeb').textContent = ':' + state.cfg.webPort;
+    $('kpiWs').textContent = state.cfg.sameOriginWs ? '/ws' : (':' + state.cfg.wsPort);
+    $('kpiWeb').textContent = state.cfg.sameOriginWs ? (location.port ? ':' + location.port : '443') : (':' + state.cfg.webPort);
     $('kpiTcp').textContent = ':' + state.cfg.tcpPort;
     $('kpiUdp').textContent = ':' + state.cfg.udpPort;
     const httpScheme = (state.cfg.tlsEnabled || location.protocol === 'https:') ? 'https' : 'http';
-    $('lanShareUrl').textContent = `${httpScheme}://${state.cfg.localIp || location.hostname}:${state.cfg.webPort}`;
+    $('lanShareUrl').textContent = state.cfg.sameOriginWs
+      ? location.origin
+      : `${httpScheme}://${state.cfg.localIp || location.hostname}:${state.cfg.webPort}`;
   }
 
   function connectWs() {

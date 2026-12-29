@@ -15,7 +15,7 @@ COPY --from=build /app/CollabCommander-1.0.0.jar ./CollabCommander-1.0.0.jar
 COPY lib/mysql-connector-j-8.4.0.jar ./lib/mysql-connector-j-8.4.0.jar
 COPY web ./web
 COPY cert ./cert
-COPY config ./config
+COPY config/db.properties.example ./config/db.properties
 RUN mkdir -p data/db data/workspace_files
-EXPOSE 8080 8081 9090 9876/udp 9888/udp
+EXPOSE 10000 8080 8081 9090 9876/udp 9888/udp
 CMD ["java", "-Dfile.encoding=UTF-8", "-jar", "CollabCommander-1.0.0.jar"]

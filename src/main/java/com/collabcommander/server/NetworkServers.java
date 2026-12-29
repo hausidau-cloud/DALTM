@@ -1313,6 +1313,7 @@ public final class NetworkServers {
         private final int multicastPort;
         private final SSLContext sslContext;
         private final boolean aesEnabled;
+        private final boolean sameOriginWs;
 
         private HttpServer server;
 
@@ -1321,7 +1322,7 @@ public final class NetworkServers {
                              DocumentSessionManager docManager, Rfc6455WebSocketServer wsServer,
                              int tcpPort, int udpPort, String multicastGroup, int multicastPort) {
             this(port, webRootPath, store, authService, rbacService, workspaceService,
-                    docManager, wsServer, tcpPort, udpPort, multicastGroup, multicastPort, null, true);
+                    docManager, wsServer, tcpPort, udpPort, multicastGroup, multicastPort, null, true, false);
         }
 
         public WebHttpServer(int port, String webRootPath, DataStore store, AuthService authService,
@@ -1329,6 +1330,15 @@ public final class NetworkServers {
                              DocumentSessionManager docManager, Rfc6455WebSocketServer wsServer,
                              int tcpPort, int udpPort, String multicastGroup, int multicastPort,
                              SSLContext sslContext, boolean aesEnabled) {
+            this(port, webRootPath, store, authService, rbacService, workspaceService,
+                    docManager, wsServer, tcpPort, udpPort, multicastGroup, multicastPort, sslContext, aesEnabled, false);
+        }
+
+        public WebHttpServer(int port, String webRootPath, DataStore store, AuthService authService,
+                             RbacService rbacService, WorkspaceService workspaceService,
+                             DocumentSessionManager docManager, Rfc6455WebSocketServer wsServer,
+                             int tcpPort, int udpPort, String multicastGroup, int multicastPort,
+                             SSLContext sslContext, boolean aesEnabled, boolean sameOriginWs) {
             this.port = port;
             this.webRoot = Paths.get(webRootPath).toAbsolutePath().normalize();
             this.store = store;
@@ -1343,6 +1353,7 @@ public final class NetworkServers {
             this.multicastPort = multicastPort;
             this.sslContext = sslContext;
             this.aesEnabled = aesEnabled;
+            this.sameOriginWs = sameOriginWs;
         }
 
         public void start() throws IOException {
@@ -1392,7 +1403,8 @@ public final class NetworkServers {
                     "multicastGroup", multicastGroup,
                     "multicastPort", multicastPort,
                     "tlsEnabled", sslContext != null,
-                    "aesEnabled", aesEnabled
+                    "aesEnabled", aesEnabled,
+                    "sameOriginWs", sameOriginWs
             ));
         }
 
@@ -1583,6 +1595,130 @@ public final class NetworkServers {
                 }
             }
             return map;
+        }
+    }
+
+    // ===== SinglePortProxy.java (Cloud/Render Single-Port HTTP + WebSocket Multiplexer) =====
+    /**
+     * Multiplexes both HTTP (Web UI + /api/*) and RFC 6455 WebSocket upgrades onto one public port
+     * (e.g., Render's $PORT). Routes Upgrade: websocket (or /ws) to internal WsServer and all other
+     * HTTP traffic to internal WebHttpServer transparently.
+     */
+    public static class SinglePortProxy {
+        private final int listenPort;
+        private final int webPort;
+        private final int wsPort;
+        private final ExecutorService pool = Executors.newCachedThreadPool();
+        private volatile ServerSocket serverSocket;
+        private volatile boolean running;
+
+        public SinglePortProxy(int listenPort, int webPort, int wsPort) {
+            this.listenPort = listenPort;
+            this.webPort = webPort;
+            this.wsPort = wsPort;
+        }
+
+        public void start() throws IOException {
+            serverSocket = new ServerSocket();
+            serverSocket.setReuseAddress(true);
+            serverSocket.bind(new InetSocketAddress(listenPort));
+            running = true;
+            pool.submit(() -> {
+                while (running) {
+                    try {
+                        Socket client = serverSocket.accept();
+                        client.setTcpNoDelay(true);
+                        pool.submit(() -> handle(client));
+                    } catch (IOException e) {
+                        if (running) System.err.println("[CLOUD] Proxy accept error: " + e.getMessage());
+                    }
+                }
+            });
+            System.out.println("[CLOUD] Single-port HTTP+WebSocket Proxy listening on 0.0.0.0:" + getLocalPort()
+                    + " (HTTP->" + webPort + ", WS->" + wsPort + ")");
+        }
+
+        public int getLocalPort() {
+            return serverSocket == null ? listenPort : serverSocket.getLocalPort();
+        }
+
+        public void stop() {
+            running = false;
+            try { if (serverSocket != null) serverSocket.close(); } catch (IOException ignored) {}
+            pool.shutdownNow();
+        }
+
+        private void handle(Socket client) {
+            Socket backend = null;
+            try {
+                InputStream cIn = client.getInputStream();
+                OutputStream cOut = client.getOutputStream();
+                ByteArrayOutputStream headerBuf = new ByteArrayOutputStream();
+                int p3 = 0, p2 = 0, p1 = 0;
+                while (true) {
+                    int b = cIn.read();
+                    if (b == -1) return;
+                    headerBuf.write(b);
+                    if (headerBuf.size() > 32768) return;
+                    if (p3 == '\r' && p2 == '\n' && p1 == '\r' && b == '\n') break;
+                    p3 = p2; p2 = p1; p1 = b;
+                }
+                byte[] headerBytes = headerBuf.toByteArray();
+                String rawHeaders = new String(headerBytes, StandardCharsets.ISO_8859_1);
+                String headersLower = rawHeaders.toLowerCase(Locale.ROOT);
+                boolean isWs = headersLower.contains("sec-websocket-key:")
+                        || headersLower.matches("(?s).*upgrade:\\s*websocket.*")
+                        || headersLower.startsWith("get /ws ")
+                        || headersLower.startsWith("get /ws?");
+
+                int targetPort = isWs ? wsPort : webPort;
+                byte[] outHeaders = headerBytes;
+                if (!isWs) {
+                    // Force one HTTP request per proxy socket so keep-alive proxies (Render/Cloudflare/HttpClient)
+                    // never send a subsequent Upgrade: websocket request down a socket already bound to HttpServer.
+                    StringBuilder sb = new StringBuilder();
+                    String[] lines = rawHeaders.split("\r\n");
+                    for (String line : lines) {
+                        if (line.isEmpty()) continue;
+                        if (line.toLowerCase(Locale.ROOT).startsWith("connection:")) continue;
+                        sb.append(line).append("\r\n");
+                    }
+                    sb.append("Connection: close\r\n\r\n");
+                    outHeaders = sb.toString().getBytes(StandardCharsets.ISO_8859_1);
+                }
+
+                backend = new Socket();
+                backend.setTcpNoDelay(true);
+                backend.connect(new InetSocketAddress("127.0.0.1", targetPort), 5000);
+                OutputStream bOut = backend.getOutputStream();
+                InputStream bIn = backend.getInputStream();
+                bOut.write(outHeaders);
+                bOut.flush();
+
+                final Socket bSock = backend;
+                Future<?> c2b = pool.submit(() -> pipe(cIn, bOut, bSock));
+                pipe(bIn, cOut, client);
+                try { c2b.get(2, TimeUnit.SECONDS); } catch (Exception ignored) {}
+            } catch (IOException ignored) {
+                // client or backend closed
+            } finally {
+                try { if (backend != null) backend.close(); } catch (IOException ignored) {}
+                try { client.close(); } catch (IOException ignored) {}
+            }
+        }
+
+        private void pipe(InputStream in, OutputStream out, Socket target) {
+            byte[] buf = new byte[16384];
+            try {
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    out.write(buf, 0, n);
+                    out.flush();
+                }
+                try { target.shutdownOutput(); } catch (IOException ignored) {}
+            } catch (IOException ignored) {
+                // stream ended
+            }
         }
     }
 }

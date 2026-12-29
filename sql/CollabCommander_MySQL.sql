@@ -189,7 +189,10 @@ INSERT IGNORE INTO documents (doc_id, workspace_id, parent_doc_id, doc_name, doc
     (1, 1, NULL, 'tai-lieu-nhom',   'FOLDER',     'inode/directory',          'ws_shared_cmp180/tai-lieu-nhom',              0, 1),
     (2, 1, NULL, 'MainDemo.java',   'CODE',       'text/x-java-source',       'ws_shared_cmp180/MainDemo.java',              1, 1),
     (3, 1, NULL, 'KeHoachDoAn.txt', 'TEXT',       'text/plain',               'ws_shared_cmp180/KeHoachDoAn.txt',            1, 1),
-    (4, 1, NULL, 'SoDoKienTruc.wb', 'WHITEBOARD', 'application/x-whiteboard', 'ws_shared_cmp180/SoDoKienTruc.wb',            0, 1),
+    (4, 1, NULL, 'SoDoKienTruc.wb', 'WHITEBOARD', 'application/x-whiteboard', 'ws_shared_cmp180/SoDoKienTruc.wb',            0, 1);
+
+-- Tách riêng doc_id=5 (parent_doc_id=1) để tương thích cả MySQL 8.0 lẫn TiDB Cloud Serverless
+INSERT IGNORE INTO documents (doc_id, workspace_id, parent_doc_id, doc_name, doc_type, mime_type, storage_path, current_revision, owner_id) VALUES
     (5, 1, 1,    'HuongDan.txt',    'TEXT',       'text/plain',               'ws_shared_cmp180/tai-lieu-nhom/HuongDan.txt', 1, 1);
 
 INSERT IGNORE INTO document_permissions (doc_id, user_id, perm_level_id, granted_by) VALUES
