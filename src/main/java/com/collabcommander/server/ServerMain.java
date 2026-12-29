@@ -111,17 +111,21 @@ public class ServerMain {
             this.cloudProxyRef = activeProxy;
             activeProxy.start();
         }
-        tcpServer.start();
-        udpServer.start();
-        if (!singlePortMode) multicastAnnouncer.start();
+        if (!singlePortMode) {
+            tcpServer.start();
+            udpServer.start();
+            multicastAnnouncer.start();
+        }
     }
 
     private volatile SinglePortProxy cloudProxyRef;
 
     public void stop() {
-        if (!singlePortMode) multicastAnnouncer.stop();
-        udpServer.stop();
-        tcpServer.stop();
+        if (!singlePortMode) {
+            multicastAnnouncer.stop();
+            udpServer.stop();
+            tcpServer.stop();
+        }
         if (cloudProxyRef != null) cloudProxyRef.stop();
         webServer.stop();
         wsServer.stop();
